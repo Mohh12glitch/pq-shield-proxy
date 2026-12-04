@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PQ Shield Dashboard</title>
+<style>
+:root{--bg:#0f1115;--card:#181b22;--text:#e8eaf0;--muted:#8b93a7;--pq:#34d399;--cl:#f59e0b;--bar:#262b36}
+@media (prefers-color-scheme:light){:root{--bg:#f4f6fa;--card:#fff;--text:#14171f;--muted:#5c6577;--pq:#059669;--cl:#d97706;--bar:#e3e7ef}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:16px/1.5 system-ui,sans-serif;padding:24px}
+main{max-width:720px;margin:0 auto}
+h1{font-size:1.4rem;margin:0 0 4px}
+.sub{color:var(--muted);margin:0 0 20px;font-size:.9rem}
+.card{background:var(--card);border-radius:14px;padding:20px;margin-bottom:16px}
+.big{font-size:3.2rem;font-weight:700;color:var(--pq);line-height:1}
+.label{color:var(--muted);font-size:.85rem;margin-top:6px}
+.row{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
+.num{font-size:1.8rem;font-weight:600}
+.pq{color:var(--pq)}.cl{color:var(--cl)}
+.split{display:flex;height:14px;border-radius:7px;overflow:hidden;background:var(--bar);margin-top:14px}
+.split div{height:100%;transition:width .4s}
+.g{margin-top:12px}
+.g .name{display:flex;justify-content:space-between;font-size:.9rem;font-family:ui-monospace,monospace}
+.g .bar{height:8px;border-radius:4px;background:var(--bar);margin-top:4px;overflow:hidden}
+.g .fill{height:100%;transition:width .4s}
+#status{font-size:.8rem;color:var(--muted)}
+</style>
+</head>
+<body>
+<main>
+  <h1>PQ Shield Dashboard</h1>
+  <p class="sub">Live view of how visitors are protected. Updates every 2 seconds.</p>
+
+  <div class="card">
+    <div class="big" id="pct">--%</div>
+    <div class="label">of requests protected by post-quantum key exchange</div>
+    <div class="split"><div id="splitPq" style="background:var(--pq);width:0"></div><div id="splitCl" style="background:var(--cl);width:0"></div></div>
+  </div>
+
+  <div class="row">
+    <div class="card"><div class="num" id="total">0</div><div class="label">Total requests</div></div>
+    <div class="card"><div class="num pq" id="pq">0</div><div class="label">PQ protected</div></div>
+    <div class="card"><div class="num cl" id="cl">0</div><div class="label">Classical only</div></div>
+  </div>
+
+  <div class="card">
+    <strong>Key exchange groups</strong>
+    <div id="groups"><div class="label">No traffic yet. Load a page through the shield.</div></div>
+  </div>
+
+  <div id="status">Connecting...</div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+async function refresh() {
+  try {
+    const r = await fetch('/__pqshield/stats', {cache: 'no-store'});
+    const s = await r.json();
+    const total = s.total_requests, pq = s.pq_protected, cl = s.classical_only;
+    $('total').textContent = total;
+    $('pq').textContent = pq;
+    $('cl').textContent = cl;
+    $('pct').textContent = total ? Math.round(pq * 100 / total) + '%' : '--%';
+    $('splitPq').style.width = total ? (pq * 100 / total) + '%' : '0';
+    $('splitCl').style.width = total ? (cl * 100 / total) + '%' : '0';
+
+    const box = $('groups');
+    box.textContent = '';
+    const entries = Object.entries(s.by_key_exchange_group || {}).sort((a, b) => b[1] - a[1]);
+    if (!entries.length) {
+      const d = document.createElement('div');
+      d.className = 'label';
+      d.textContent = 'No traffic yet. Load a page through the shield.';
+      box.appendChild(d);
+    }
+    for (const [name, count] of entries) {
+      const isPq = name.includes('MLKEM');
+      const g = document.createElement('div'); g.className = 'g';
+      const n = document.createElement('div'); n.className = 'name';
+      const a = document.createElement('span'); a.textContent = name + (isPq ? '  (post-quantum)' : '  (classical)');
+      const b = document.createElement('span'); b.textContent = count;
+      n.append(a, b);
+      const bar = document.createElement('div'); bar.className = 'bar';
+      const f = document.createElement('div'); f.className = 'fill';
+      f.style.width = (count * 100 / total) + '%';
+      f.style.background = isPq ? 'var(--pq)' : 'var(--cl)';
+      bar.appendChild(f);
+      g.append(n, bar);
+      box.appendChild(g);
+    }
+    $('status').textContent = 'Running since ' + new Date(s.started).toLocaleString() + ' | last update ' + new Date().toLocaleTimeString();
+  } catch (e) {
+    $('status').textContent = 'Cannot reach the shield: ' + e.message;
+  }
+}
+refresh();
+setInterval(refresh, 2000);
+</script>
+</body>
+</html>
