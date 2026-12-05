@@ -27,8 +27,10 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"os/signal"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -64,7 +66,9 @@ func (c *Config) validate() error {
 
 	backend, err := url.Parse(c.Backend)
 	if err != nil {
-		return fmt.Errorf("bad backend URL: %w", err)
+		// url.Parse includes the supplied URL in its error; configuration URLs
+		// can contain sensitive path or query values.
+		return errors.New("bad backend URL syntax")
 	}
 	if !backend.IsAbs() || backend.Host == "" || backend.Opaque != "" {
 		return errors.New("backend must be an absolute URL with a host")
@@ -169,6 +173,13 @@ func groupInfo(r *http.Request) (string, bool) {
 	return name, strings.Contains(name, "MLKEM")
 }
 
+func safeBackendAddress(target *url.URL) string {
+	if target == nil {
+		return ""
+	}
+	return target.Scheme + "://" + target.Host
+}
+
 func requireReadOnlyMethod(w http.ResponseWriter, r *http.Request) bool {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		w.Header().Set("Allow", "GET, HEAD")
@@ -186,7 +197,7 @@ func newHandler(cfg *Config, stats *Stats) (http.Handler, error) {
 	}
 	// Only expose the backend scheme and authority. Paths and query parameters
 	// can contain deployment-specific or sensitive values.
-	stats.setSystemInfo(cfg.Policy, target.Scheme+"://"+target.Host)
+	stats.setSystemInfo(cfg.Policy, safeBackendAddress(target))
 
 	// The default TLS verification behavior is retained. In particular, do not
 	// set InsecureSkipVerify: HTTPS upstream certificates must validate.
@@ -204,6 +215,14 @@ func newHandler(cfg *Config, stats *Stats) (http.Handler, error) {
 		Transport: transport,
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(target)
+			// Do not let client-supplied forwarding metadata be mistaken for
+			// values asserted by this proxy.
+			for header := range pr.Out.Header {
+				lower := strings.ToLower(header)
+				if lower == "forwarded" || lower == "x-real-ip" || strings.HasPrefix(lower, "x-forwarded-") {
+					delete(pr.Out.Header, header)
+				}
+			}
 			pr.SetXForwarded()
 
 			group, pq := groupInfo(pr.In)
@@ -223,7 +242,9 @@ func newHandler(cfg *Config, stats *Stats) (http.Handler, error) {
 			if !errors.Is(proxyErr, context.Canceled) {
 				stats.recordBackendResult(false)
 			}
-			log.Printf("backend request failed: %v", proxyErr)
+			// Transport errors can include the complete upstream URL, including
+			// paths and query values. Log only the error type.
+			log.Printf("backend request failed (%T)", proxyErr)
 			http.Error(w, "backend unavailable", http.StatusBadGateway)
 		},
 	}
@@ -257,7 +278,7 @@ func newHandler(cfg *Config, stats *Stats) (http.Handler, error) {
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		group, pq := groupInfo(r)
 		stats.record(group, pq)
-		log.Printf("%s %s %s kex=%s pq=%v", r.RemoteAddr, r.Method, r.URL.Path, group, pq)
+		log.Printf("%s %s kex=%s pq=%v", r.RemoteAddr, r.Method, group, pq)
 		proxy.ServeHTTP(w, r)
 	})
 	return mux, nil
@@ -289,8 +310,70 @@ func newTLSConfig(cfg *Config) (*tls.Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := validateServerCertificate(cert, time.Now()); err != nil {
+		return nil, err
+	}
 	tc.Certificates = []tls.Certificate{cert}
 	return tc, nil
+}
+
+func validateServerCertificate(cert tls.Certificate, now time.Time) error {
+	if len(cert.Certificate) == 0 {
+		return errors.New("server certificate contains no certificate")
+	}
+	leaf, err := x509.ParseCertificate(cert.Certificate[0])
+	if err != nil {
+		return fmt.Errorf("parsing server certificate: %w", err)
+	}
+	if now.Before(leaf.NotBefore) {
+		return fmt.Errorf("server certificate is not valid before %s", leaf.NotBefore.UTC().Format(time.RFC3339))
+	}
+	if now.After(leaf.NotAfter) {
+		return fmt.Errorf("server certificate expired at %s", leaf.NotAfter.UTC().Format(time.RFC3339))
+	}
+	if leaf.KeyUsage != 0 && leaf.KeyUsage&x509.KeyUsageDigitalSignature == 0 {
+		return errors.New("server certificate does not allow digital signatures")
+	}
+	if len(leaf.ExtKeyUsage) > 0 || len(leaf.UnknownExtKeyUsage) > 0 {
+		serverAuth := false
+		for _, usage := range leaf.ExtKeyUsage {
+			if usage == x509.ExtKeyUsageServerAuth || usage == x509.ExtKeyUsageAny {
+				serverAuth = true
+				break
+			}
+		}
+		if !serverAuth {
+			return errors.New("server certificate is not valid for server authentication")
+		}
+	}
+	return nil
+}
+
+func serveUntilShutdown(ctx context.Context, srv *http.Server, serve func() error) error {
+	serveErr := make(chan error, 1)
+	go func() {
+		serveErr <- serve()
+	}()
+
+	select {
+	case err := <-serveErr:
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			_ = srv.Close()
+			return fmt.Errorf("graceful shutdown: %w", err)
+		}
+		err := <-serveErr
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	}
 }
 
 func selfSignedCert() (tls.Certificate, error) {
@@ -359,7 +442,14 @@ func main() {
 		MaxHeaderBytes:    1 << 20,
 	}
 
-	log.Printf("PQ Shield listening on %s -> %s (policy: %s)", cfg.Listen, cfg.Backend, cfg.Policy)
+	target, _ := url.Parse(cfg.Backend) // loadConfig validated this URL.
+	log.Printf("PQ Shield listening on %s -> %s (policy: %s)", cfg.Listen, safeBackendAddress(target), cfg.Policy)
 	log.Printf("dashboard at https://<host>%s/__pqshield/", cfg.Listen)
-	log.Fatal(srv.ListenAndServeTLS("", ""))
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := serveUntilShutdown(ctx, srv, func() error {
+		return srv.ListenAndServeTLS("", "")
+	}); err != nil {
+		log.Fatalf("server error: %v", err)
+	}
 }

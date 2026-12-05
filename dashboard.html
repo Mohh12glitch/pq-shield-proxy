@@ -3,438 +3,320 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="theme-color" content="#0a100f">
-<meta name="description" content="PQ Shield Proxy security and traffic overview">
+<meta name="theme-color" content="#060b17">
+<meta name="description" content="PQ Shield Proxy hybrid post-quantum key exchange overview">
 <title>PQ Shield — Security overview</title>
 <style>
-:root {
-  color-scheme: dark;
-  --page: #0a100f;
-  --sidebar: #0d1412;
-  --surface: #111a17;
-  --surface-raised: #15201c;
-  --line: #26342e;
-  --line-soft: #1c2923;
-  --text: #e8f0eb;
-  --muted: #91a198;
-  --quiet: #63736a;
-  --teal: #58d6bc;
-  --emerald: #40c98b;
-  --amber: #e5b76c;
-  --red: #ed827d;
-  --radius: 12px;
-  font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  font-synthesis: none;
-  text-rendering: optimizeLegibility;
-}
-* { box-sizing: border-box; }
-html { scroll-behavior: smooth; }
-body { min-width: 320px; min-height: 100vh; margin: 0; background: var(--page); color: var(--text); }
-a { color: inherit; text-decoration: none; }
-button, a { -webkit-tap-highlight-color: transparent; }
-a:focus-visible { outline: 2px solid var(--teal); outline-offset: 4px; }
-.shell { min-height: 100vh; }
-.sidebar {
-  position: fixed; inset: 0 auto 0 0; z-index: 2; display: flex; width: 248px; flex-direction: column;
-  border-right: 1px solid var(--line-soft); background: var(--sidebar); padding: 27px 16px 18px;
-}
-.brand { display: flex; align-items: center; gap: 11px; padding: 0 9px 35px; }
-.brand-mark { display: grid; width: 34px; height: 34px; place-items: center; border: 1px solid #286354; border-radius: 10px; background: #10241e; color: var(--teal); }
-.brand-name { font-size: 14px; font-weight: 650; letter-spacing: -.02em; }
-.brand-caption { display: block; margin-top: 2px; color: var(--quiet); font-size: 10px; font-weight: 500; letter-spacing: .12em; text-transform: uppercase; }
-.nav-label { padding: 0 10px 10px; color: var(--quiet); font-size: 10px; font-weight: 650; letter-spacing: .13em; text-transform: uppercase; }
-.nav-list { display: grid; gap: 4px; }
-.nav-link { display: flex; min-height: 42px; align-items: center; gap: 11px; border: 1px solid transparent; border-radius: 8px; padding: 0 10px; color: var(--muted); font-size: 13px; transition: background-color .16s ease, border-color .16s ease, color .16s ease; }
-.nav-link:hover { background: #121d18; color: var(--text); }
-.nav-link[aria-current="location"] { border-color: #263a32; background: #14211c; color: var(--teal); }
-.nav-link svg { flex: 0 0 auto; color: currentColor; }
-.sidebar-bottom { margin-top: auto; border-top: 1px solid var(--line-soft); padding: 16px 9px 0; color: var(--quiet); font-size: 11px; }
-.sidebar-version { display: flex; justify-content: space-between; }
-.version-value { color: var(--muted); font-variant-numeric: tabular-nums; }
-.main { width: min(100% - 248px, 1440px); margin-left: 248px; padding: 0 42px 48px; }
-.topbar { display: flex; min-height: 86px; align-items: center; justify-content: space-between; gap: 20px; border-bottom: 1px solid var(--line-soft); }
-.eyebrow { margin: 0 0 4px; color: var(--quiet); font-size: 10px; font-weight: 650; letter-spacing: .14em; text-transform: uppercase; }
-h1 { margin: 0; font-size: 21px; font-weight: 610; letter-spacing: -.035em; }
-.top-meta { display: flex; align-items: center; gap: 20px; color: var(--muted); font-size: 12px; }
-.connection { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
-.status-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--quiet); }
-.connection[data-state="connected"] .status-dot { background: var(--emerald); }
-.connection[data-state="error"] .status-dot { background: var(--red); }
-.connection[data-state="loading"] .status-dot { background: var(--amber); }
-.updated { font-variant-numeric: tabular-nums; white-space: nowrap; }
-main { padding-top: 29px; }
-.section { scroll-margin-top: 20px; }
-.section-heading { display: flex; align-items: end; justify-content: space-between; gap: 16px; margin: 0 0 15px; }
-h2 { margin: 0; font-size: 14px; font-weight: 620; letter-spacing: -.01em; }
-.section-note { color: var(--quiet); font-size: 11px; }
-.overview { display: grid; grid-template-columns: minmax(260px, 1.2fr) repeat(3, minmax(130px, .8fr)); gap: 12px; }
-.card { min-width: 0; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }
-.protection-card { position: relative; display: flex; min-height: 174px; align-items: center; gap: 20px; overflow: hidden; padding: 20px 22px; }
-.protection-card::after { position: absolute; right: -49px; bottom: -83px; width: 192px; height: 192px; border: 1px solid #20352d; border-radius: 50%; content: ""; pointer-events: none; }
-.protection-card::before { position: absolute; right: -18px; bottom: -52px; width: 130px; height: 130px; border: 1px solid #20352d; border-radius: 50%; content: ""; pointer-events: none; }
-.ring-wrap { position: relative; flex: 0 0 104px; width: 104px; height: 104px; }
-.ring { width: 100%; height: 100%; transform: rotate(-90deg); }
-.ring-track, .ring-value { fill: none; stroke-width: 7; }
-.ring-track { stroke: #26352e; }
-.ring-value { stroke: var(--teal); stroke-linecap: round; transition: stroke-dasharray .3s ease; }
-.ring-label { position: absolute; inset: 0; display: grid; place-content: center; text-align: center; }
-.ring-number { font-size: 23px; font-weight: 650; letter-spacing: -.06em; font-variant-numeric: tabular-nums; }
-.ring-unit { margin-top: -1px; color: var(--quiet); font-size: 9px; letter-spacing: .09em; text-transform: uppercase; }
-.protection-copy { position: relative; z-index: 1; }
-.metric-title { color: var(--muted); font-size: 11px; }
-.protection-copy strong { display: block; margin-top: 7px; font-size: 14px; font-weight: 570; }
-.protection-copy p { max-width: 170px; margin: 6px 0 0; color: var(--quiet); font-size: 11px; line-height: 1.55; }
-.metric-card { display: flex; min-height: 174px; flex-direction: column; justify-content: space-between; padding: 18px 17px 16px; }
-.metric-top { display: flex; align-items: center; justify-content: space-between; }
-.metric-icon { display: grid; width: 30px; height: 30px; place-items: center; border: 1px solid var(--line); border-radius: 8px; color: var(--muted); }
-.metric-card[data-tone="pq"] .metric-icon { border-color: #225541; color: var(--emerald); }
-.metric-card[data-tone="classic"] .metric-icon { border-color: #55462f; color: var(--amber); }
-.metric-value { margin-top: 13px; font-size: 27px; font-weight: 620; letter-spacing: -.055em; font-variant-numeric: tabular-nums; }
-.metric-name { margin-top: 3px; color: var(--muted); font-size: 11px; }
-.metric-foot { margin-top: 11px; color: var(--quiet); font-size: 10px; }
-.panel { padding: 19px 20px; }
-.traffic-panel { margin-top: 28px; }
-.distribution { display: flex; height: 10px; overflow: hidden; border-radius: 99px; background: #202b26; }
-.distribution-segment { width: 0; transition: width .3s ease; }
-.distribution-segment.pq { background: var(--emerald); }
-.distribution-segment.classical { background: var(--amber); }
-.distribution-legend { display: flex; flex-wrap: wrap; gap: 18px; margin-top: 14px; }
-.legend-item { display: inline-flex; align-items: center; gap: 7px; color: var(--muted); font-size: 11px; }
-.legend-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--emerald); }
-.legend-dot.classical { background: var(--amber); }
-.legend-value { color: var(--text); font-variant-numeric: tabular-nums; }
-.traffic-footnote { margin: 13px 0 0; color: var(--quiet); font-size: 10px; }
-.analytics { margin-top: 29px; }
-.analytics-panel { padding: 0; }
-.analytics-head, .group-row { display: grid; grid-template-columns: minmax(180px, 1.1fr) minmax(130px, 1fr) 72px; align-items: center; gap: 18px; }
-.analytics-head { padding: 12px 20px; border-bottom: 1px solid var(--line-soft); color: var(--quiet); font-size: 10px; font-weight: 600; letter-spacing: .08em; text-transform: uppercase; }
-.analytics-head span:last-child { text-align: right; }
-.group-list { padding: 0 20px; }
-.group-row { min-height: 64px; border-bottom: 1px solid var(--line-soft); }
-.group-row:last-child { border-bottom: 0; }
-.group-name { display: flex; align-items: center; gap: 10px; min-width: 0; }
-.group-marker { display: grid; width: 27px; height: 27px; flex: 0 0 auto; place-items: center; border: 1px solid #225541; border-radius: 7px; color: var(--emerald); }
-.group-row[data-kind="classical"] .group-marker { border-color: #55462f; color: var(--amber); }
-.group-label { min-width: 0; overflow-wrap: anywhere; font-size: 11px; font-weight: 560; }
-.group-kind { display: block; margin-top: 3px; color: var(--quiet); font-size: 9px; font-weight: 500; }
-.group-track { height: 6px; overflow: hidden; border-radius: 99px; background: #202b26; }
-.group-bar { width: 0; height: 100%; border-radius: inherit; background: var(--emerald); transition: width .3s ease; }
-.group-row[data-kind="classical"] .group-bar { background: var(--amber); }
-.group-count { text-align: right; font-size: 12px; font-variant-numeric: tabular-nums; }
-.empty-row { padding: 25px 12px; color: var(--muted); font-size: 12px; text-align: center; }
-.system { margin-top: 29px; }
-.system-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
-.system-card { min-height: 102px; padding: 15px 16px; }
-.system-label { color: var(--quiet); font-size: 10px; }
-.system-value { display: block; margin-top: 13px; overflow-wrap: anywhere; font-size: 12px; font-weight: 560; }
-.system-sub { display: block; margin-top: 4px; color: var(--quiet); font-size: 10px; }
-.state-text[data-state="connected"] { color: var(--emerald); }
-.state-text[data-state="unavailable"] { color: var(--red); }
-.state-text[data-state="awaiting_request"] { color: var(--muted); }
-.load-state { padding: 32px; color: var(--muted); font-size: 12px; text-align: center; }
-.load-state[hidden] { display: none; }
-.connection-message { min-height: 0; color: var(--red); font-size: 11px; }
-.connection-message:not(:empty) { margin: 12px 0 0; }
-.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; clip-path: inset(50%); }
-@media (max-width: 1120px) {
-  .main { padding-right: 28px; padding-left: 28px; }
-  .overview { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-  .protection-card { grid-column: 1 / -1; min-height: 142px; }
-  .system-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-}
-@media (max-width: 760px) {
-  .sidebar { position: static; width: auto; padding: 14px 18px 0; border-right: 0; border-bottom: 1px solid var(--line-soft); }
-  .brand { padding: 0 0 13px; }
-  .nav-label, .sidebar-bottom { display: none; }
-  .nav-list { display: flex; overflow-x: auto; gap: 5px; margin: 0 -18px; padding: 0 18px 12px; scrollbar-width: none; }
-  .nav-list::-webkit-scrollbar { display: none; }
-  .nav-link { min-height: 36px; flex: 0 0 auto; gap: 7px; padding: 0 9px; font-size: 11px; }
-  .nav-link svg { width: 15px; height: 15px; }
-  .main { width: 100%; margin: 0; padding: 0 20px 36px; }
-  .topbar { min-height: 76px; }
-  main { padding-top: 22px; }
-}
-@media (max-width: 540px) {
-  .main { padding-right: 15px; padding-left: 15px; }
-  .topbar { align-items: flex-start; flex-direction: column; justify-content: center; gap: 10px; padding: 13px 0; }
-  .top-meta { width: 100%; justify-content: space-between; gap: 8px; font-size: 10px; }
-  h1 { font-size: 19px; }
-  .overview { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; }
-  .protection-card { min-height: 132px; gap: 13px; padding: 14px; }
-  .ring-wrap { flex-basis: 88px; width: 88px; height: 88px; }
-  .ring-number { font-size: 20px; }
-  .protection-copy p { font-size: 10px; }
-  .metric-card { min-height: 126px; padding: 13px; }
-  .metric-value { font-size: 23px; }
-  .metric-foot { margin-top: 7px; }
-  .panel { padding: 15px; }
-  .analytics-head, .group-row { grid-template-columns: minmax(132px, 1.2fr) minmax(55px, .7fr) 42px; gap: 10px; }
-  .analytics-head { padding: 11px 13px; font-size: 8px; }
-  .group-list { padding: 0 13px; }
-  .group-name { gap: 7px; }
-  .group-marker { width: 24px; height: 24px; }
-  .group-label { font-size: 10px; }
-  .system-grid { gap: 9px; }
-  .system-card { min-height: 94px; padding: 12px; }
-  .system-value { font-size: 11px; }
-  .section-note { font-size: 9px; text-align: right; }
-}
-@media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { scroll-behavior: auto !important; transition-duration: .01ms !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; }
-}
+:root{color-scheme:dark;--bg:#060b17;--panel:#0b1428;--line:#1b2a47;--text:#e6eefc;--muted:#8a9bbd;--quiet:#5d6f94;--teal:#2fe0c0;--amber:#f2a33a;--red:#ff5b5b;--ok:#3fd68c;font-family:Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;color:var(--text);background:radial-gradient(1200px 700px at 78% 30%,#0c2a2e55,transparent 60%),radial-gradient(900px 600px at 15% 55%,#3a101822,transparent 60%),var(--bg)}
+button{font:inherit;color:inherit}
+.app{max-width:1500px;margin:0 auto;padding:0 28px 36px}
+header{display:flex;flex-wrap:wrap;align-items:center;gap:16px 22px;padding:20px 0 6px}
+.logo{display:grid;place-items:center;width:38px;height:38px;border-radius:10px;border:1px solid #1f6f63;background:#0b2a2a;color:var(--teal)}
+h1{margin:0;font-size:22px;font-weight:560;letter-spacing:-.02em}
+.tabs{display:flex;gap:4px;padding:3px;border:1px solid var(--line);border-radius:999px;background:#0a1226}
+.tab{border:0;background:none;border-radius:999px;padding:6px 16px;font-size:13px;color:var(--muted);cursor:pointer}
+.tab[aria-selected=true]{background:#14233f;color:var(--text);box-shadow:inset 0 0 0 1px #2a3d63}
+.tab:focus-visible,.lnk:focus-visible{outline:2px solid var(--teal);outline-offset:2px}
+.pills{margin-left:auto;display:flex;flex-wrap:wrap;gap:8px;font-size:12px;color:var(--muted)}
+.pill{display:inline-flex;align-items:center;gap:7px;padding:7px 12px;border:1px solid var(--line);border-radius:8px;background:#0a1226;white-space:nowrap}
+.pill b{color:var(--text);font-weight:560}
+.dot{width:7px;height:7px;border-radius:50%;background:var(--quiet)}
+[data-state=connected] .dot{background:var(--ok);box-shadow:0 0 8px var(--ok)}
+[data-state=error] .dot{background:var(--red)}
+.stage{position:relative;margin-top:6px}
+.stage svg{display:block;width:100%;height:auto;max-height:68vh}
+.side{}
+.narrow .side{display:none}
+text{font-family:inherit;fill:var(--text)}
+.mut{fill:var(--muted)}.qt{fill:var(--quiet)}
+.big{font-size:30px;font-weight:600}.med{font-size:15px}.sm{font-size:12px}
+.cap{font-size:12px;font-weight:600;letter-spacing:.14em;fill:var(--muted)}
+.arc{font-size:13px;font-weight:600;letter-spacing:.32em}
+.lnk{fill:#4ea3ff;font-size:12px;cursor:pointer}.lnk:hover{text-decoration:underline}
+.spin{transform-box:fill-box;transform-origin:center}
+@media (prefers-reduced-motion:no-preference){.spin{animation:spin 90s linear infinite}}
+@keyframes spin{to{transform:rotate(360deg)}}
+.facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;margin:6px 0 18px}
+.fact,.col,.inv{border:1px solid var(--line);border-radius:12px;background:linear-gradient(180deg,#0d1730,#09112288)}
+.fact{padding:12px 14px}
+.fact span{display:block;font-size:11px;letter-spacing:.1em;text-transform:uppercase;color:var(--quiet)}
+.fact strong{display:block;margin-top:5px;font-size:14px;font-weight:560;overflow-wrap:anywhere}
+.cols{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+.col{padding:14px 16px}
+.col h3{display:flex;align-items:center;gap:8px;margin:0 0 10px;font-size:13px;font-weight:600}
+.col h3 i{width:10px;height:10px;border-radius:3px;background:var(--c)}
+.row{display:flex;justify-content:space-between;gap:12px;padding:8px 0;border-top:1px solid #15223d;font-size:13px}
+.row span:first-child{color:var(--text);overflow-wrap:anywhere}.row span:last-child{color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+.empty{padding:8px 0;color:var(--quiet);font-size:13px}
+.note{margin:16px 2px 0;color:var(--quiet);font-size:12px;line-height:1.6}
+.inv{padding:6px 16px 10px}
+.grow{display:grid;grid-template-columns:minmax(150px,1.1fr) 2fr 90px 60px;gap:14px;align-items:center;padding:12px 0;border-top:1px solid #15223d;font-size:13px}
+.grow:first-child{border-top:0}
+.ghead{color:var(--quiet);font-size:11px;letter-spacing:.1em;text-transform:uppercase}
+.kind{margin-left:8px;padding:2px 7px;border-radius:99px;font-size:11px;background:#10203e;color:var(--muted)}
+.track{height:7px;border-radius:99px;background:#101b33;overflow:hidden}.bar{height:100%;border-radius:99px;background:var(--c);box-shadow:0 0 10px var(--c)}
+.num{text-align:right;font-variant-numeric:tabular-nums}
+[hidden]{display:none!important}
+@media (max-width:900px){.cols{grid-template-columns:1fr}.pills{margin-left:0}.grow{grid-template-columns:1fr 70px}.grow .track{display:none}.app{padding:0 16px 28px}}
 </style>
 </head>
 <body>
-<div class="shell">
-  <aside class="sidebar" aria-label="Dashboard sidebar">
-    <a class="brand" href="#overview" aria-label="PQ Shield dashboard overview">
-      <span class="brand-mark" aria-hidden="true">
-        <svg viewBox="0 0 24 24" width="20" height="20" fill="none"><path d="M12 2.8 19 5.6v5.7c0 4.6-2.9 8-7 9.9-4.1-1.9-7-5.3-7-9.9V5.6l7-2.8Z" stroke="currentColor" stroke-width="1.5"/><path d="m8.8 11.8 2.1 2.1 4.4-4.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
-      </span>
-      <span class="brand-name">PQ Shield<span class="brand-caption">Proxy console</span></span>
-    </a>
-    <div class="nav-label">Workspace</div>
-    <nav class="nav-list" aria-label="Dashboard sections">
-      <a class="nav-link" href="#overview" aria-current="location">
-        <svg viewBox="0 0 20 20" width="17" height="17" fill="none" aria-hidden="true"><rect x="2.5" y="2.5" width="6" height="6" rx="1.2" stroke="currentColor"/><rect x="11.5" y="2.5" width="6" height="6" rx="1.2" stroke="currentColor"/><rect x="2.5" y="11.5" width="6" height="6" rx="1.2" stroke="currentColor"/><rect x="11.5" y="11.5" width="6" height="6" rx="1.2" stroke="currentColor"/></svg>Overview
-      </a>
-      <a class="nav-link" href="#traffic">
-        <svg viewBox="0 0 20 20" width="17" height="17" fill="none" aria-hidden="true"><path d="M2.5 15.5h15M4 13V9.5m4 3.5V5m4 8V7.5m4 5.5V3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>Traffic analytics
-      </a>
-      <a class="nav-link" href="#security">
-        <svg viewBox="0 0 20 20" width="17" height="17" fill="none" aria-hidden="true"><path d="M10 2.4 16 4.8v4.9c0 3.9-2.5 6.8-6 8.4-3.5-1.6-6-4.5-6-8.4V4.8l6-2.4Z" stroke="currentColor" stroke-width="1.35"/><path d="m7.4 9.9 1.7 1.7 3.6-3.7" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>Security
-      </a>
-      <a class="nav-link" href="#system">
-        <svg viewBox="0 0 20 20" width="17" height="17" fill="none" aria-hidden="true"><rect x="3" y="3" width="14" height="5.5" rx="1.2" stroke="currentColor"/><rect x="3" y="11.5" width="14" height="5.5" rx="1.2" stroke="currentColor"/><path d="M5.5 5.7h.1m-.1 8.4h.1" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M8 5.7h6m-6 8.4h6" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>System information
-      </a>
-    </nav>
-    <div class="sidebar-bottom"><div class="sidebar-version"><span>Service</span><span class="version-value">PQ Shield Proxy</span></div></div>
-  </aside>
-
-  <div class="main">
-    <header class="topbar">
-      <div><p class="eyebrow">Security operations</p><h1>Dashboard</h1></div>
-      <div class="top-meta">
-        <span id="connection" class="connection" data-state="loading" role="status"><span class="status-dot" aria-hidden="true"></span><span id="connection-label">Connecting to proxy</span></span>
-        <span>Policy <strong id="policy-value">—</strong></span>
-        <span id="updated" class="updated">Waiting for data</span>
-      </div>
-    </header>
-
-    <main>
-      <p id="load-state" class="load-state" role="status">Loading proxy telemetry…</p>
-      <section class="section" id="overview" aria-labelledby="overview-heading">
-        <div class="section-heading"><div><p class="eyebrow">Live protection</p><h2 id="overview-heading">Security overview</h2></div><span class="section-note">Request-level distribution</span></div>
-        <div class="overview">
-          <article class="card protection-card" id="security">
-            <div class="ring-wrap" role="img" id="protection-chart" aria-label="PQ protection percentage unavailable">
-              <svg class="ring" viewBox="0 0 100 100" aria-hidden="true"><circle class="ring-track" cx="50" cy="50" r="42"/><circle class="ring-value" id="ring-value" cx="50" cy="50" r="42" stroke-dasharray="0 264"/></svg>
-              <div class="ring-label"><span class="ring-number" id="pq-percent">—</span><span class="ring-unit">PQ protected</span></div>
-            </div>
-            <div class="protection-copy"><span class="metric-title">Hybrid key exchange</span><strong id="protection-summary">Awaiting telemetry</strong><p>Share of requests protected with a post-quantum key exchange.</p></div>
-          </article>
-          <article class="card metric-card" data-tone="neutral"><div class="metric-top"><span class="metric-title">All requests</span><span class="metric-icon" aria-hidden="true"><svg viewBox="0 0 18 18" width="16" height="16" fill="none"><path d="M3 4.5h12M3 9h12M3 13.5h12" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><circle cx="5" cy="4.5" r="1" fill="currentColor"/><circle cx="10" cy="9" r="1" fill="currentColor"/></svg></span></div><div><div class="metric-value" id="total-count">—</div><div class="metric-name">Total requests</div><div class="metric-foot">Since proxy start</div></div></article>
-          <article class="card metric-card" data-tone="pq"><div class="metric-top"><span class="metric-title">Hybrid PQ</span><span class="metric-icon" aria-hidden="true"><svg viewBox="0 0 18 18" width="16" height="16" fill="none"><path d="M9 2.2 14.5 4.4v4.5c0 3.5-2.3 6.1-5.5 7.5-3.2-1.4-5.5-4-5.5-7.5V4.4L9 2.2Z" stroke="currentColor" stroke-width="1.3"/><path d="m6.8 8.9 1.5 1.5 3.1-3.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg></span></div><div><div class="metric-value" id="pq-count">—</div><div class="metric-name">PQ-protected requests</div><div class="metric-foot">X25519 + ML-KEM</div></div></article>
-          <article class="card metric-card" data-tone="classic"><div class="metric-top"><span class="metric-title">Classical</span><span class="metric-icon" aria-hidden="true"><svg viewBox="0 0 18 18" width="16" height="16" fill="none"><circle cx="9" cy="9" r="6.2" stroke="currentColor" stroke-width="1.3"/><path d="M9 5.4v3.9l2.5 1.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg></span></div><div><div class="metric-value" id="classical-count">—</div><div class="metric-name">Classical-only requests</div><div class="metric-foot">Fallback connections</div></div></article>
-        </div>
-      </section>
-
-      <section class="section traffic-panel" id="traffic" aria-labelledby="traffic-heading">
-        <div class="section-heading"><div><p class="eyebrow">Request mix</p><h2 id="traffic-heading">Traffic distribution</h2></div><span class="section-note">No synthetic or estimated data</span></div>
-        <article class="card panel">
-          <div class="distribution" role="img" id="distribution-chart" aria-label="Traffic distribution unavailable"><span class="distribution-segment pq" id="distribution-pq"></span><span class="distribution-segment classical" id="distribution-classical"></span></div>
-          <div class="distribution-legend"><span class="legend-item"><i class="legend-dot" aria-hidden="true"></i>Hybrid PQ <strong class="legend-value" id="distribution-pq-count">—</strong></span><span class="legend-item"><i class="legend-dot classical" aria-hidden="true"></i>Classical <strong class="legend-value" id="distribution-classical-count">—</strong></span></div>
-          <p class="traffic-footnote" id="traffic-footnote">Waiting for the first stats response.</p>
-        </article>
-      </section>
-
-      <section class="section analytics" aria-labelledby="analytics-heading">
-        <div class="section-heading"><div><p class="eyebrow">Negotiated groups</p><h2 id="analytics-heading">Key exchange analytics</h2></div><span class="section-note">Counts reflect HTTP requests</span></div>
-        <article class="card analytics-panel">
-          <div class="analytics-head" aria-hidden="true"><span>Key exchange group</span><span>Traffic share</span><span>Requests</span></div>
-          <div class="group-list" id="group-list" aria-live="polite"><div class="empty-row">Loading key exchange groups…</div></div>
-        </article>
-      </section>
-
-      <section class="section system" id="system" aria-labelledby="system-heading">
-        <div class="section-heading"><div><p class="eyebrow">Runtime details</p><h2 id="system-heading">System information</h2></div><span class="section-note">Configuration-safe view</span></div>
-        <div class="system-grid">
-          <article class="card system-card"><span class="system-label">Proxy uptime</span><strong class="system-value" id="uptime-value">—</strong><span class="system-sub" id="started-value">Start time unavailable</span></article>
-          <article class="card system-card"><span class="system-label">Backend connection</span><strong class="system-value state-text" id="backend-state" data-state="awaiting_request">Awaiting request</strong><span class="system-sub" id="backend-checked">No upstream request observed</span></article>
-          <article class="card system-card"><span class="system-label">Public TLS</span><strong class="system-value" id="tls-value">—</strong><span class="system-sub">Client-facing minimum version</span></article>
-          <article class="card system-card"><span class="system-label">Backend address</span><strong class="system-value" id="backend-value">—</strong><span class="system-sub" id="system-policy">Policy: —</span></article>
-        </div>
-      </section>
-      <p class="connection-message" id="error-message" role="status" aria-live="polite"></p>
-    </main>
+<div class="app" id="app">
+<header>
+  <span class="logo" aria-hidden="true"><svg viewBox="0 0 20 20" width="20" height="20" fill="none"><path d="M10 2.4 16 4.8v4.9c0 3.9-2.5 6.8-6 8.4-3.5-1.6-6-4.5-6-8.4V4.8l6-2.4Z" stroke="currentColor" stroke-width="1.4"/><path d="m7.4 9.9 1.7 1.7 3.6-3.7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+  <h1>PQ Shield Security Overview</h1>
+  <div class="tabs" role="tablist">
+    <button class="tab" role="tab" id="t-ov" aria-selected="true" aria-controls="p-ov">Overview</button>
+    <button class="tab" role="tab" id="t-inv" aria-selected="false" aria-controls="p-inv">Inventory</button>
   </div>
+  <div class="pills">
+    <span class="pill" id="conn" data-state="loading" role="status"><i class="dot"></i><span id="conn-l">Connecting</span></span>
+    <span class="pill">Policy <b id="pol">—</b></span>
+    <span class="pill" id="upd">Waiting for data</span>
+  </div>
+</header>
+
+<p class="note" id="load" role="status" aria-live="polite">Loading proxy stats…</p>
+<section id="p-ov" role="tabpanel" aria-labelledby="t-ov">
+  <div class="stage" id="stage">
+    <svg id="viz" viewBox="0 0 1260 660" role="img" aria-label="Security overview: share of requests using hybrid post-quantum key exchange">
+      <defs>
+        <radialGradient id="gt" gradientUnits="userSpaceOnUse" cx="630" cy="330" r="225"><stop offset=".2" stop-color="#2fe0c0" stop-opacity="0"/><stop offset="1" stop-color="#2fe0c0" stop-opacity=".30"/></radialGradient>
+        <radialGradient id="ga" gradientUnits="userSpaceOnUse" cx="630" cy="330" r="225"><stop offset=".2" stop-color="#f2a33a" stop-opacity="0"/><stop offset="1" stop-color="#f2a33a" stop-opacity=".30"/></radialGradient>
+        <radialGradient id="gn" gradientUnits="userSpaceOnUse" cx="630" cy="330" r="225"><stop offset=".2" stop-color="#8a9bbd" stop-opacity="0"/><stop offset="1" stop-color="#8a9bbd" stop-opacity=".14"/></radialGradient>
+        <filter id="glow" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="5"/></filter>
+      </defs>
+      <g id="dyn"></g>
+    </svg>
+  </div>
+  <div class="facts" id="facts"></div>
+  <div class="cols" id="cols"></div>
+  <p class="note">Hybrid key exchange only: certificates and signatures are still classical. Counts are HTTP requests since the proxy started, not visitors or TLS handshakes. Nothing on this page is estimated.</p>
+</section>
+
+<section id="p-inv" role="tabpanel" aria-labelledby="t-inv" hidden>
+  <div class="inv" id="inv" aria-live="polite"></div>
+  <p class="note">Every key-exchange group negotiated on the public listener. Groups containing ML-KEM use hybrid post-quantum key exchange.</p>
+</section>
+<p class="note" id="err" role="status" aria-live="polite"></p>
 </div>
 <script>
 (() => {
   'use strict';
-  const $ = id => document.getElementById(id);
-  const groupNodes = new Map();
-  const numberFormat = new Intl.NumberFormat();
-  let lastGroupSignature = '';
-  let lastUpdatedAt = null;
-  let startedAt = null;
-
-  function setText(id, value) {
-    const node = $(id);
-    if (node && node.textContent !== String(value)) node.textContent = String(value);
+  const NS = 'http://www.w3.org/2000/svg', CX = 630, CY = 330, ORB = 312;
+  const $ = id => document.getElementById(id), fmt = new Intl.NumberFormat();
+  const rad = d => d * Math.PI / 180;
+  const pt = (a, r) => [CX + r * Math.sin(rad(a)), CY - r * Math.cos(rad(a))];
+  const P = p => p.map(n => n.toFixed(1)).join(' ');
+  function s(tag, attrs, text, parent) {
+    const n = document.createElementNS(NS, tag);
+    for (const k in attrs) n.setAttribute(k, attrs[k]);
+    if (text != null) n.textContent = text;
+    if (parent) parent.appendChild(n);
+    return n;
   }
-
-  function setWidth(node, value) {
-    const width = `${Math.max(0, Math.min(100, value))}%`;
-    if (node.style.width !== width) node.style.width = width;
+  function h(tag, cls, text, parent) {
+    const n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text != null) n.textContent = text;
+    if (parent) parent.appendChild(n);
+    return n;
   }
+  const cut = (v, n) => v.length > n ? v.slice(0, n - 1) + '…' : v;
+  const isPQ = name => name.includes('MLKEM');
+  const statusText = v => v === 'connected' ? 'Connected' : v === 'unavailable' ? 'Unavailable' : 'Awaiting first request';
+  let last = null, started = null, lastOK = null, lastSnapshot = '';
 
-  function formatDuration(milliseconds) {
-    const seconds = Math.max(0, Math.floor(milliseconds / 1000));
-    const days = Math.floor(seconds / 86400);
-    const hours = Math.floor((seconds % 86400) / 3600);
-    const minutes = Math.floor((seconds % 3600) / 60);
-    const parts = [];
-    if (days) parts.push(`${days}d`);
-    if (hours || days) parts.push(`${hours}h`);
-    parts.push(`${minutes}m`);
-    return parts.join(' ');
-  }
-
-  function formatDate(value) {
-    const date = new Date(value);
-    return Number.isNaN(date.getTime()) ? 'Unavailable' : date.toLocaleString();
-  }
-
-  function statusLabel(status) {
-    if (status === 'connected') return 'Connected';
-    if (status === 'unavailable') return 'Unavailable';
-    return 'Awaiting request';
-  }
-
-  function updateGroups(groups, total) {
-    const entries = Object.entries(groups || {}).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
-    const signature = entries.map(([name]) => name).join('\u0000');
-    const list = $('group-list');
-    if (signature !== lastGroupSignature) {
-      list.replaceChildren();
-      groupNodes.clear();
-      lastGroupSignature = signature;
-      if (!entries.length) {
-        const empty = document.createElement('div');
-        empty.className = 'empty-row';
-        empty.textContent = 'No key exchange traffic recorded yet.';
-        list.appendChild(empty);
-      }
-      for (const [name] of entries) {
-        const isPQ = name.includes('MLKEM');
-        const row = document.createElement('div');
-        row.className = 'group-row';
-        row.dataset.kind = isPQ ? 'pq' : 'classical';
-        const label = document.createElement('div');
-        label.className = 'group-name';
-        const marker = document.createElement('span');
-        marker.className = 'group-marker';
-        marker.setAttribute('aria-hidden', 'true');
-        marker.textContent = isPQ ? 'P' : 'C';
-        const nameBox = document.createElement('div');
-        const title = document.createElement('div');
-        title.className = 'group-label';
-        title.textContent = name;
-        const type = document.createElement('span');
-        type.className = 'group-kind';
-        type.textContent = isPQ ? 'Hybrid post-quantum' : 'Classical';
-        title.appendChild(type);
-        nameBox.appendChild(title);
-        label.append(marker, nameBox);
-        const track = document.createElement('div');
-        track.className = 'group-track';
-        track.setAttribute('aria-hidden', 'true');
-        const bar = document.createElement('div');
-        bar.className = 'group-bar';
-        track.appendChild(bar);
-        const count = document.createElement('span');
-        count.className = 'group-count';
-        row.append(label, track, count);
-        list.appendChild(row);
-        groupNodes.set(name, {row, bar, count});
-      }
-    }
-    for (const [name, count] of entries) {
-      const nodes = groupNodes.get(name);
-      if (!nodes) continue;
-      const safeCount = Number.isFinite(count) ? count : 0;
-      const formatted = numberFormat.format(safeCount);
-      if (nodes.count.textContent !== formatted) nodes.count.textContent = formatted;
-      setWidth(nodes.bar, total ? safeCount * 100 / total : 0);
+  function showTab(which) {
+    for (const [t, p, on] of [['t-ov', 'p-ov', which === 'ov'], ['t-inv', 'p-inv', which === 'inv']]) {
+      $(t).setAttribute('aria-selected', String(on));
+      $(t).tabIndex = on ? 0 : -1;
+      $(p).hidden = !on;
     }
   }
+  const tabNames = ['ov', 'inv'];
+  for (const which of tabNames) {
+    const tab = $('t-' + which);
+    tab.onclick = () => showTab(which);
+    tab.onkeydown = e => {
+      let next = null;
+      if (e.key === 'ArrowRight' || e.key === 'ArrowDown') next = tabNames[(tabNames.indexOf(which) + 1) % tabNames.length];
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') next = tabNames[(tabNames.indexOf(which) + tabNames.length - 1) % tabNames.length];
+      if (e.key === 'Home') next = tabNames[0];
+      if (e.key === 'End') next = tabNames[tabNames.length - 1];
+      if (next) { e.preventDefault(); showTab(next); $('t-' + next).focus(); }
+    };
+  }
+  showTab('ov');
 
-  function render(snapshot) {
-    const total = Number(snapshot.total_requests) || 0;
-    const pq = Number(snapshot.pq_protected) || 0;
-    const classical = Number(snapshot.classical_only) || 0;
-    const pct = total ? Math.round(pq * 100 / total) : 0;
-    const circumference = 2 * Math.PI * 42;
-    const ring = $('ring-value');
-    const ringDash = `${circumference * pct / 100} ${circumference}`;
-    if (ring.getAttribute('stroke-dasharray') !== ringDash) ring.setAttribute('stroke-dasharray', ringDash);
-    setText('pq-percent', total ? `${pct}%` : '—');
-    setText('protection-summary', total ? `${numberFormat.format(pq)} of ${numberFormat.format(total)} requests` : 'No traffic recorded');
-    $('protection-chart').setAttribute('aria-label', total ? `${pct}% of requests used hybrid post-quantum key exchange` : 'No requests recorded');
-    setText('total-count', numberFormat.format(total));
-    setText('pq-count', numberFormat.format(pq));
-    setText('classical-count', numberFormat.format(classical));
-    setText('distribution-pq-count', numberFormat.format(pq));
-    setText('distribution-classical-count', numberFormat.format(classical));
-    setWidth($('distribution-pq'), total ? pq * 100 / total : 0);
-    setWidth($('distribution-classical'), total ? classical * 100 / total : 0);
-    $('distribution-chart').setAttribute('aria-label', total ? `Traffic mix: ${pct}% hybrid post-quantum and ${100 - pct}% classical` : 'No requests recorded');
-    setText('traffic-footnote', total ? 'Distribution is calculated from observed HTTP requests since proxy start.' : 'No requests have passed through the proxy yet.');
-    setText('policy-value', snapshot.policy || 'Unknown');
-    setText('system-policy', `Policy: ${snapshot.policy || 'Unknown'}`);
-    setText('tls-value', snapshot.tls_version || 'Unknown');
-    setText('backend-value', snapshot.backend || 'Not available');
-    const backendState = snapshot.backend_status || 'awaiting_request';
-    $('backend-state').dataset.state = backendState;
-    setText('backend-state', statusLabel(backendState));
-    setText('backend-checked', snapshot.backend_checked_at ? `Last upstream response ${formatDate(snapshot.backend_checked_at)}` : 'No upstream request observed');
-    startedAt = new Date(snapshot.started);
-    setText('started-value', `Started ${formatDate(snapshot.started)}`);
-    setText('uptime-value', Number.isNaN(startedAt.getTime()) ? 'Unavailable' : formatDuration(Date.now() - startedAt.getTime()));
-    updateGroups(snapshot.by_key_exchange_group, total);
-    $('load-state').hidden = true;
-    lastUpdatedAt = new Date();
-    setText('updated', `Updated ${lastUpdatedAt.toLocaleTimeString()}`);
-    $('connection').dataset.state = 'connected';
-    setText('connection-label', 'Proxy connected');
-    setText('error-message', '');
+  function fit() {
+    const narrow = window.innerWidth < 900;
+    $('app').classList.toggle('narrow', narrow);
+    $('viz').setAttribute('viewBox', narrow ? '300 0 660 660' : '0 0 1260 660');
+  }
+  window.addEventListener('resize', fit);
+
+  function wedge(g, a0, ang, fill) {
+    if (ang <= 0) return;
+    if (ang >= 359.9) { s('circle', {cx: CX, cy: CY, r: 225, fill}, null, g); return; }
+    const [x1, y1] = pt(a0, 225), [x2, y2] = pt(a0 + ang, 225);
+    s('path', {d: `M${CX} ${CY}L${P([x1, y1])}A225 225 0 ${ang > 180 ? 1 : 0} 1 ${P([x2, y2])}Z`, fill}, null, g);
+  }
+
+  function node(g, x, y, color) {
+    s('circle', {cx: x, cy: y, r: 17, fill: '#0a1530', stroke: color, 'stroke-width': 1.2}, null, g);
+    s('circle', {cx: x, cy: y, r: 5, fill: color}, null, g);
+  }
+
+  function card(g, x, y, w, title, value, tone) {
+    s('rect', {x, y, width: w, height: 56, rx: 8, fill: '#0b1832', stroke: '#22365c'}, null, g);
+    s('text', {x: x + 14, y: y + 22, class: 'sm mut'}, title, g);
+    const c = tone === 'ok' ? 'var(--ok)' : tone === 'warn' ? 'var(--amber)' : 'var(--text)';
+    s('text', {x: x + 14, y: y + 43, class: 'med', style: 'font-weight:560;fill:' + c}, value, g);
+  }
+
+  function draw(d, total, pq, cl) {
+    const g = $('dyn');
+    g.replaceChildren();
+    const pqA = total ? 360 * pq / total : 0, a0 = 45 - pqA / 2;
+    const segs = total ? [
+      {n: pq, a: a0, ang: pqA, mid: 45, c: 'var(--teal)', hex: '#2fe0c0', grad: 'url(#gt)', cap: 'HYBRID PQ EXCHANGE', label: 'Hybrid post-quantum key exchange', up: true},
+      {n: cl, a: a0 + pqA, ang: 360 - pqA, mid: 225, c: 'var(--amber)', hex: '#f2a33a', grad: 'url(#ga)', cap: 'HARVEST NOW, DECRYPT LATER RISK', label: 'Classical key exchange', up: false}
+    ] : [{n: 0, a: 0, ang: 360, mid: 45, c: '#8a9bbd', hex: '#8a9bbd', grad: 'url(#gn)'}];
+
+    s('circle', {cx: CX, cy: CY, r: ORB, fill: 'none', stroke: '#1d3358', 'stroke-width': 1}, null, g);
+    s('circle', {cx: CX, cy: CY, r: ORB + 14, fill: 'none', stroke: '#14223e', 'stroke-width': 1, 'stroke-dasharray': '2 6', class: 'spin'}, null, g);
+    for (const sg of segs) wedge(g, sg.a, sg.ang, sg.grad);
+
+    const ticks = s('g', {'stroke-linecap': 'round'}, null, g);
+    for (let i = 0; i < 180; i++) {
+      const a = i * 2, u = ((a - a0) % 360 + 360) % 360;
+      const sg = total ? (u < pqA ? segs[0] : segs[1]) : segs[0];
+      const rnd = Math.abs((Math.sin(i * 12.9898) * 43758.5453) % 1);
+      const [x1, y1] = pt(a, 250 - (10 + 24 * rnd)), [x2, y2] = pt(a, 250);
+      s('line', {x1: x1.toFixed(1), y1: y1.toFixed(1), x2: x2.toFixed(1), y2: y2.toFixed(1), stroke: sg.hex, 'stroke-width': 2.2, opacity: (.4 + .5 * rnd).toFixed(2)}, null, ticks);
+    }
+    s('circle', {cx: CX, cy: CY, r: 250, fill: 'none', stroke: '#1d3358', 'stroke-width': 1}, null, g);
+
+    s('circle', {cx: CX, cy: CY, r: 78, fill: '#0a1530', stroke: segs[0].hex, 'stroke-width': 1.5, opacity: .5, filter: 'url(#glow)'}, null, g);
+    s('circle', {cx: CX, cy: CY, r: 78, fill: '#08112a', stroke: segs[0].hex, 'stroke-width': 1.5}, null, g);
+    s('circle', {cx: CX, cy: CY, r: 90, fill: 'none', stroke: segs[0].hex, 'stroke-width': 2, 'stroke-dasharray': '1 5', opacity: .6, class: 'spin'}, null, g);
+    s('text', {x: CX, y: CY - 4, class: 'big', 'text-anchor': 'middle'}, fmt.format(total), g);
+    s('text', {x: CX, y: CY + 20, class: 'sm mut', 'text-anchor': 'middle'}, total ? 'Total requests' : 'No traffic yet', g);
+    if (total) s('text', {x: CX, y: CY + 38, class: 'sm', 'text-anchor': 'middle', style: 'fill:var(--teal)'}, Math.round(pq * 100 / total) + '% hybrid PQ', g);
+
+    if (total) {
+      const defs = s('defs', {}, null, g);
+      for (const sg of segs) {
+        if (!sg.n) continue;
+        const id = sg.up ? 'lp-pq' : 'lp-cl';
+        const d1 = sg.up ? `M${P(pt(sg.mid - 55, 268))}A268 268 0 0 1 ${P(pt(sg.mid + 55, 268))}` : `M${P(pt(sg.mid + 55, 284))}A284 284 0 0 0 ${P(pt(sg.mid - 55, 284))}`;
+        s('path', {id, d: d1}, null, defs);
+        const t = s('text', {class: 'arc', style: 'fill:' + sg.c}, null, g);
+        s('textPath', {href: '#' + id, startOffset: '50%', 'text-anchor': 'middle'}, sg.cap, t);
+        const [bx, by] = pt(sg.mid, 150);
+        s('text', {x: bx, y: by, class: 'big', 'text-anchor': 'middle'}, fmt.format(sg.n), g);
+        s('text', {x: bx, y: by + 20, class: 'sm', 'text-anchor': 'middle', style: 'fill:' + sg.c}, sg.label, g);
+      }
+    }
+
+    const side = s('g', {class: 'side'}, null, g);
+    const groups = Object.keys(d.by_key_exchange_group || {}).length;
+    const left = [[-200, 'All requests', total, 'var(--text)'], [-70, 'Hybrid PQ', pq, 'var(--teal)'], [70, 'Classical only', cl, 'var(--amber)'], [200, 'Key-exchange groups', groups, 'var(--text)']];
+    for (const [dy, lab, val, col] of left) {
+      const x = CX - Math.sqrt(ORB * ORB - dy * dy), y = CY + dy;
+      node(side, x, y, col);
+      s('text', {x: x - 30, y: y - 6, class: 'med mut', 'text-anchor': 'end'}, lab, side);
+      s('text', {x: x - 30, y: y + 26, class: 'big', 'text-anchor': 'end'}, fmt.format(val), side);
+    }
+
+    const strict = d.policy === 'require_pq', backend = d.backend || '', https = backend.startsWith('https://');
+    let y = CY - 150, x = CX + Math.sqrt(ORB * ORB - 150 * 150);
+    node(side, x, y, strict ? '#3fd68c' : '#f2a33a');
+    s('text', {x: x + 30, y: y - 8, class: 'cap'}, 'POLICY ENFORCEMENT', side);
+    s('text', {x: x + 30, y: y + 14, class: 'sm mut'}, strict ? 'require_pq: classical-only clients are refused' : 'allow_classical: classical fallback is permitted', side);
+    card(side, x + 30, y + 28, 290, 'Recommendation', strict ? 'Strict policy active' : (cl ? 'Move to require_pq when clients allow' : 'Consider require_pq for strict mode'), strict ? 'ok' : 'warn');
+    y = CY + 105; x = CX + Math.sqrt(ORB * ORB - 105 * 105);
+    node(side, x, y, https ? '#3fd68c' : '#f2a33a');
+    s('text', {x: x + 30, y: y - 8, class: 'cap'}, 'UPSTREAM LINK', side);
+    s('text', {x: x + 30, y: y + 14, class: 'sm mut'}, cut(backend || 'Not available', 38), side);
+    card(side, x + 30, y + 28, 290, 'Upstream encryption', https ? 'HTTPS, verification enabled' : 'Plain HTTP (development only)', https ? 'ok' : 'warn');
+    card(side, x + 30, y + 92, 290, 'Upstream status', statusText(d.backend_status), d.backend_status === 'connected' ? 'ok' : d.backend_status === 'unavailable' ? 'warn' : '');
+  }
+
+  function column(parent, title, color, rows, emptyText) {
+    const c = h('div', 'col', null, parent);
+    const t = h('h3', null, title, c);
+    const i = h('i', null, null); i.style.setProperty('--c', color); t.prepend(i);
+    if (!rows.length) h('div', 'empty', emptyText, c);
+    for (const [a, b] of rows) { const r = h('div', 'row', null, c); h('span', null, a, r); h('span', null, b, r); }
+  }
+
+  function lists(d, entries) {
+    const f = $('facts'); f.replaceChildren();
+    const up = started && !Number.isNaN(started.getTime()) ? Math.floor((Date.now() - started.getTime()) / 60000) : null;
+    const items = [['Policy', d.policy || 'Unknown'], ['Public TLS', d.tls_version || 'Unknown'], ['Upstream', d.backend || 'Not available'], ['Upstream status', statusText(d.backend_status)], ['Uptime', up == null ? 'Unavailable' : `${Math.floor(up / 1440)}d ${Math.floor(up % 1440 / 60)}h ${up % 60}m`]];
+    for (const [k, v] of items) { const e = h('div', 'fact', null, f); h('span', null, k, e); h('strong', null, v, e); }
+    const c = $('cols'); c.replaceChildren();
+    const strict = d.policy === 'require_pq';
+    column(c, 'Data exposure controls', 'var(--red)', [['TLS 1.2 and older', 'Refused (TLS 1.3 minimum)'], ['Classical key exchange', strict ? 'Refused' : 'Allowed']], '');
+    column(c, 'Harvest now, decrypt later', 'var(--amber)', entries.filter(([n]) => !isPQ(n)).slice(0, 3).map(([n, v]) => [n, fmt.format(v) + ' req']), 'No classical traffic recorded');
+    column(c, 'Hybrid PQ key exchange', 'var(--teal)', entries.filter(([n]) => isPQ(n)).slice(0, 3).map(([n, v]) => [n, fmt.format(v) + ' req']), 'No hybrid PQ traffic recorded');
+  }
+
+  function inventory(entries, total) {
+    const el = $('inv'); el.replaceChildren();
+    const hd = h('div', 'grow ghead', null, el);
+    for (const t of ['Key-exchange group', 'Traffic share', 'Requests', 'Share']) h('span', t === 'Requests' || t === 'Share' ? 'num' : '', t, hd);
+    if (!entries.length) { h('div', 'empty', 'No key exchange traffic recorded yet.', el); return; }
+    for (const [name, v] of entries) {
+      const pqk = isPQ(name), r = h('div', 'grow', null, el), a = h('span', null, name, r);
+      h('span', 'kind', pqk ? 'Hybrid PQ' : 'Classical', a);
+      const tr = h('div', 'track', null, r), b = h('div', 'bar', null, tr);
+      b.style.setProperty('--c', pqk ? 'var(--teal)' : 'var(--amber)');
+      b.style.width = (total ? Math.min(100, v * 100 / total) : 0) + '%';
+      h('span', 'num', fmt.format(v), r);
+      h('span', 'num', (total ? Math.round(v * 100 / total) : 0) + '%', r);
+    }
+  }
+
+  function render(d) {
+    const total = Number(d.total_requests) || 0, pq = Number(d.pq_protected) || 0, cl = Number(d.classical_only) || 0;
+    started = new Date(d.started);
+    const entries = Object.entries(d.by_key_exchange_group || {}).filter(([, v]) => Number.isFinite(v)).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+    draw(d, total, pq, cl);
+    lists(d, entries);
+    inventory(entries, total);
+    $('viz').setAttribute('aria-label', total ? `${Math.round(pq * 100 / total)}% of ${total} requests used hybrid post-quantum key exchange` : 'No requests recorded yet');
+    $('pol').textContent = d.policy || 'Unknown';
   }
 
   async function poll() {
     try {
-      const response = await fetch('/__pqshield/stats', {cache: 'no-store', headers: {Accept: 'application/json'}});
-      if (!response.ok) throw new Error(`Stats endpoint returned ${response.status}`);
-      const snapshot = await response.json();
-      if (!snapshot || typeof snapshot !== 'object' || !Number.isFinite(Number(snapshot.total_requests))) {
-        throw new Error('Stats response has an unexpected format');
+      const r = await fetch('/__pqshield/stats', {cache: 'no-store', headers: {Accept: 'application/json'}});
+      if (!r.ok) throw new Error('Stats endpoint returned ' + r.status);
+      const d = await r.json();
+      if (!d || typeof d !== 'object' || !Number.isSafeInteger(d.total_requests) || d.total_requests < 0 || !Number.isSafeInteger(d.pq_protected) || d.pq_protected < 0 || !Number.isSafeInteger(d.classical_only) || d.classical_only < 0) throw new Error('Unexpected stats format');
+      const signature = JSON.stringify(d);
+      if (signature !== lastSnapshot) {
+        render(d);
+        last = d;
+        lastSnapshot = signature;
       }
-      render(snapshot);
-    } catch (error) {
-      $('connection').dataset.state = 'error';
-      setText('connection-label', 'Stats unavailable');
-      setText('error-message', lastUpdatedAt ? `Unable to refresh telemetry. Showing the last successful update from ${lastUpdatedAt.toLocaleTimeString()}.` : 'Unable to reach proxy stats. Retrying automatically.');
-      if (!lastUpdatedAt) {
-        $('load-state').hidden = false;
-        setText('load-state', 'Unable to load proxy telemetry. Retrying automatically…');
-      }
+      $('load').hidden = true;
+      $('conn').dataset.state = 'connected'; $('conn-l').textContent = 'Proxy connected';
+      lastOK = new Date(); $('upd').textContent = 'Updated ' + lastOK.toLocaleTimeString();
+      $('err').textContent = '';
+    } catch (e) {
+      $('conn').dataset.state = 'error'; $('conn-l').textContent = 'Stats unavailable';
+      $('err').textContent = lastOK ? 'Unable to refresh. Showing the last update from ' + lastOK.toLocaleTimeString() + '.' : 'Unable to reach proxy stats. Retrying automatically.';
+      if (!last) $('load').textContent = 'Stats unavailable. Retrying automatically…';
     }
     window.setTimeout(poll, 2000);
   }
-
-  window.setInterval(() => {
-    if (startedAt && !Number.isNaN(startedAt.getTime())) setText('uptime-value', formatDuration(Date.now() - startedAt.getTime()));
-  }, 60000);
+  fit();
   poll();
 })();
 </script>

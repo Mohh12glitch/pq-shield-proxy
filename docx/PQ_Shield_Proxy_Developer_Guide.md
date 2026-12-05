@@ -65,7 +65,9 @@ The example backend is http://127.0.0.1:5000 and opts into plaintext HTTP for lo
 - allow_classical offers X25519MLKEM768, then X25519 and P-256.
 - Hybrid key exchange is separate from certificate authentication and signature algorithms.
 - The upstream HTTPS transport retains normal certificate and hostname verification. Do not set InsecureSkipVerify.
+- Configured listener certificates must match their private key and be currently valid. Constrained key usage must permit digital signatures and server authentication.
 - Upstream dial, TLS handshake, and response-header waits use bounded timeouts.
+- SIGINT and SIGTERM start a graceful server shutdown with a 15-second deadline.
 
 ### Forwarded headers
 
@@ -74,7 +76,7 @@ The example backend is http://127.0.0.1:5000 and opts into plaintext HTTP for lo
 | X-PQ-Shield-Group | Proxy to backend | Negotiated key-exchange group. Client-provided values are replaced. |
 | X-PQ-Shield-PQ | Proxy to backend | Whether the negotiated group name includes MLKEM. |
 | X-PQ-Shield | Response to client | Echoes the group recorded for the proxied request. |
-| X-Forwarded-* | Proxy to backend | Forwarding headers set by ReverseProxy. |
+| X-Forwarded-For / Host / Proto | Proxy to backend | Client-supplied forwarding headers are removed; the proxy generates these values. Other forwarded fields from the client are discarded. |
 
 Counters count HTTP requests, not unique visitors or TLS handshakes. Dashboard and stats routes are served directly and are excluded from backend traffic counts.
 
@@ -101,6 +103,7 @@ Backend status is based on proxied requests, not an active health check. Any rec
 - Use a trusted production certificate and private key for the public listener.
 - Restrict network access to /__pqshield/ and /__pqshield/stats; they expose operational metrics and policy.
 - The dashboard exposes only backend scheme and host. Backend URLs containing embedded credentials are rejected.
+- The dashboard and stats endpoints have no built-in authentication; restrict them with network access controls.
 - Use require_pq only when intended clients support X25519MLKEM768.
 - Counters are in-memory operational metrics, not an audit log, and reset at process restart.
 

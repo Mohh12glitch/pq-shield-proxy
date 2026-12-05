@@ -108,6 +108,7 @@ Each of these is deliberate and, where noted, covered by a test. If a task requi
 10. The dashboard response carries a restrictive `Content-Security-Policy` (`default-src 'none'`, `connect-src 'self'`, `frame-ancestors 'none'`; inline script and style are allowed because the dashboard is one embedded file), plus `Cache-Control: no-store` and `Referrer-Policy: no-referrer`. Do not loosen it. Tested for presence.
 11. The dashboard route uses the exact-match pattern `/__pqshield/{$}`. Do not "simplify" it, or it will swallow every path under `/__pqshield/`.
 12. The stats JSON field names (`started`, `total_requests`, `pq_protected`, `classical_only`, `by_key_exchange_group`, `policy`, `tls_version`, `backend`, `backend_status`, `backend_checked_at`) are a public contract with the dashboard. Rename one only if you update `dashboard.html` and the tests in the same change. `backend_status` is `awaiting_request`, `connected` or `unavailable`.
+    `TestDashboardServedAndDoesNotCountAsTraffic` also requires the served page to contain the text `Security overview` (it is in the `<title>`), so keep it. The dashboard may use only inline CSS and JS and same-origin `fetch`: the CSP blocks external fonts, images (including `data:` URLs), scripts and requests. Show only real counters, never estimated or placeholder numbers.
 
 **Concurrency and counting**
 13. All stats access goes through the mutex. `snapshot()` returns a lock-free copy including a copied `ByGroup` map. Tested. Never return a struct that contains the mutex.
