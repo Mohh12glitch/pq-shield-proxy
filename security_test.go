@@ -1,0 +1,362 @@
+package main
+
+import (
+	"crypto/tls"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func testMonitorConfig() *Config {
+	cfg := &Config{}
+	cfg.applyDefaults()
+	return cfg
+}
+
+func TestEventStoreCreatesUniqueEventsAndCopiesMetadata(t *testing.T) {
+	store := NewEventStore(10, time.Hour)
+	metadata := map[string]string{"source": "test"}
+	event := store.Record(SecurityEvent{Category: EventUnexpectedMethod, Severity: SeverityInformational, Metadata: metadata})
+	metadata["source"] = "changed"
+	if event.ID == "" || event.Timestamp.IsZero() {
+		t.Fatalf("event missing generated identity or timestamp: %+v", event)
+	}
+	items, total := store.List(10, 0)
+	if total != 1 || items[0].Metadata["source"] != "test" {
+		t.Fatalf("event store failed to copy event metadata: %+v", items)
+	}
+	if event.ID != items[0].ID {
+		t.Fatalf("event identity changed: %q versus %q", event.ID, items[0].ID)
+	}
+}
+
+func TestEventStoreRetentionBoundAndPagination(t *testing.T) {
+	store := NewEventStore(3, time.Hour)
+	store.Record(SecurityEvent{Timestamp: time.Now().Add(-2 * time.Hour), Category: EventTLSHandshakeFailure, Severity: SeverityLow})
+	for i := 0; i < 5; i++ {
+		store.Record(SecurityEvent{Category: EventClassicalConnection, Severity: SeverityMedium})
+	}
+	items, total := store.List(2, 0)
+	if total != 3 || len(items) != 2 {
+		t.Fatalf("retention or pagination failed: total=%d items=%d", total, len(items))
+	}
+	if items[0].Timestamp.Before(items[1].Timestamp) {
+		t.Fatalf("events are not newest first: %+v", items)
+	}
+	if summary := store.Summary(); summary.Total != 3 || summary.BySeverity[SeverityMedium] != 3 {
+		t.Fatalf("event summary counts are wrong: %+v", summary)
+	}
+}
+
+func TestEventStoreConcurrentRecordingIsBoundedAndUnique(t *testing.T) {
+	const records = 250
+	store := NewEventStore(100, time.Hour)
+	var wg sync.WaitGroup
+	for i := 0; i < records; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			store.Record(SecurityEvent{Category: EventUnexpectedMethod, Severity: SeverityInformational})
+		}()
+	}
+	wg.Wait()
+	items, total := store.List(100, 0)
+	if total != 100 || len(items) != 100 {
+		t.Fatalf("event cap not enforced: total=%d len=%d", total, len(items))
+	}
+	ids := make(map[string]struct{}, len(items))
+	for _, event := range items {
+		if _, ok := ids[event.ID]; ok {
+			t.Fatalf("duplicate event id %q", event.ID)
+		}
+		ids[event.ID] = struct{}{}
+	}
+}
+
+func TestAlertThresholdAndCooldown(t *testing.T) {
+	engine := NewAlertEngine(time.Minute, 5*time.Minute)
+	now := time.Now()
+	if engine.Observe("tls", 2, now) {
+		t.Fatal("alert fired below threshold")
+	}
+	if !engine.Observe("tls", 2, now.Add(time.Second)) {
+		t.Fatal("alert did not fire at threshold")
+	}
+	if engine.Observe("tls", 2, now.Add(2*time.Second)) {
+		t.Fatal("alert flooded during cooldown")
+	}
+	if engine.Observe("tls", 2, now.Add(2*time.Minute)) {
+		t.Fatal("alert cooldown was not retained across threshold windows")
+	}
+	if engine.Observe("tls", 2, now.Add(6*time.Minute)) {
+		t.Fatal("alert fired before a new threshold after cooldown")
+	}
+	if !engine.Observe("tls", 2, now.Add(6*time.Minute+time.Second)) {
+		t.Fatal("alert did not rearm after cooldown and threshold")
+	}
+}
+
+func TestMonitorClassifiesEventsAndTracksCrypto(t *testing.T) {
+	cfg := testMonitorConfig()
+	cfg.SecurityEventMax = 100
+	cfg.ClassicalAlertThreshold = 1
+	cfg.RequestRateThreshold = 2
+	monitor := NewSecurityMonitor(cfg)
+	monitor.RecordTLSConnection("192.0.2.1:4000", tls.ConnectionState{HandshakeComplete: true, Version: tls.VersionTLS13, CurveID: tls.X25519MLKEM768})
+	monitor.RecordTLSConnection("192.0.2.2:4000", tls.ConnectionState{HandshakeComplete: true, Version: tls.VersionTLS13, CurveID: tls.X25519})
+	monitor.RecordRequest("192.0.2.3:5000", http.MethodGet)
+	monitor.RecordRequest("192.0.2.4:5000", "BREW")
+	monitor.RecordSuspiciousRequest("192.0.2.5:5000", "/../../etc/passwd")
+	monitor.RecordRequest("192.0.2.6:5000", http.MethodGet)
+	monitor.RecordRequest("192.0.2.6:5000", http.MethodGet)
+	inventory := monitor.Inventory()
+	if inventory.ObservedConnections != 2 || inventory.HybridConnections != 1 || inventory.ClassicalConnections != 1 || inventory.PQAdoptionPercent == nil || *inventory.PQAdoptionPercent != 50 {
+		t.Fatalf("cryptographic inventory inaccurate: %+v", inventory)
+	}
+	if inventory.KeyExchangeGroups["X25519MLKEM768"] != 1 || inventory.TLSVersions["TLS 1.3"] != 2 || len(inventory.PQAdoptionTrend) != 1 {
+		t.Fatalf("cryptographic detail missing: %+v", inventory)
+	}
+	counts := monitor.Events.Summary().ByCategory
+	for _, category := range []EventCategory{EventClassicalConnection, EventAlert, EventUnexpectedMethod, EventSuspiciousRequest, EventAbnormalRate} {
+		if counts[category] == 0 {
+			t.Errorf("expected %q event, got counts %+v", category, counts)
+		}
+	}
+	if counts[EventUnexpectedMethod] != 1 || counts[EventSuspiciousRequest] != 1 {
+		t.Fatalf("ordinary traffic was misclassified: %+v", counts)
+	}
+	events, _ := monitor.Events.List(100, 0)
+	severityFound := map[EventSeverity]bool{}
+	for _, event := range events {
+		severityFound[event.Severity] = true
+	}
+	if !severityFound[SeverityLow] || !severityFound[SeverityMedium] {
+		t.Fatalf("expected evidence-based low and medium severities, got %+v", severityFound)
+	}
+}
+
+func TestBackendAndTLSFailureAlerts(t *testing.T) {
+	cfg := testMonitorConfig()
+	cfg.BackendFailureAlertThreshold = 2
+	cfg.TLSFailureAlertThreshold = 2
+	monitor := NewSecurityMonitor(cfg)
+	monitor.RecordTLSFailure("192.0.2.4:4000", "handshake_failure", nil)
+	monitor.RecordTLSFailure("192.0.2.4:4001", "handshake_failure", nil)
+	monitor.RecordBackendFailure("192.0.2.7:5000", false)
+	monitor.RecordBackendFailure("192.0.2.7:5000", true)
+	summary := monitor.Summary()
+	if summary.TLSHandshakeFailures != 2 || summary.BackendFailures != 2 || summary.BackendTimeouts != 1 || summary.AlertsEmitted < 2 {
+		t.Fatalf("failure/alert counts inaccurate: %+v", summary)
+	}
+	if summary.Events.ByCategory[EventRepeatedFailures] == 0 || summary.Events.ByCategory[EventAlert] < 2 {
+		t.Fatalf("failure alerts missing: %+v", summary.Events)
+	}
+	if summary.Events.BySeverity[SeverityHigh] == 0 {
+		t.Fatalf("repeated TLS/backend alert severity was not classified high: %+v", summary.Events.BySeverity)
+	}
+}
+
+func TestRepeatedFailedApplicationResponsesAndServerErrors(t *testing.T) {
+	cfg := testMonitorConfig()
+	cfg.FailedRequestThreshold = 2
+	monitor := NewSecurityMonitor(cfg)
+	monitor.RecordApplicationStatus("192.0.2.20:4500", http.StatusNotFound)
+	if got := monitor.Events.Summary().ByCategory[EventRepeatedFailures]; got != 0 {
+		t.Fatalf("single not-found response was treated as repeated failure: %d", got)
+	}
+	monitor.RecordApplicationStatus("192.0.2.20:4501", http.StatusForbidden)
+	monitor.RecordApplicationStatus("192.0.2.21:4500", http.StatusInternalServerError)
+	summary := monitor.Summary()
+	if summary.Events.ByCategory[EventRepeatedFailures] != 1 || summary.Events.ByCategory[EventBackendResponseFailure] != 1 {
+		t.Fatalf("failed response monitoring inaccurate: %+v", summary.Events)
+	}
+	if summary.BackendResponseFailures != 1 {
+		t.Fatalf("backend server error counter inaccurate: %+v", summary)
+	}
+}
+
+func TestProxyRecordsRepeatedApplicationFailures(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer backend.Close()
+	cfg := &Config{Backend: backend.URL, Policy: "allow_classical", AllowInsecureBackend: true, FailedRequestThreshold: 2}
+	cfg.applyDefaults()
+	monitor := NewSecurityMonitor(cfg)
+	handler, err := newHandler(cfg, newStats(), monitor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/missing", nil)
+		req.RemoteAddr = "192.0.2.40:5000"
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, req)
+		if response.Code != http.StatusNotFound {
+			t.Fatalf("backend status changed by monitoring: %d", response.Code)
+		}
+	}
+	if got := monitor.Events.Summary().ByCategory[EventRepeatedFailures]; got != 1 {
+		t.Fatalf("repeated backend authorization/not-found result not recorded: %d", got)
+	}
+	events, _ := monitor.Events.List(10, 0)
+	serialized, err := json.Marshal(events)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(serialized), "/missing") {
+		t.Fatalf("event record persisted a request path: %s", serialized)
+	}
+}
+
+func TestSuspiciousTraversalObservedBeforeServeMuxRedirect(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer backend.Close()
+	cfg := &Config{Backend: backend.URL, Policy: "allow_classical", AllowInsecureBackend: true}
+	cfg.applyDefaults()
+	monitor := NewSecurityMonitor(cfg)
+	handler, err := newHandler(cfg, newStats(), monitor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/../../etc/passwd", nil)
+	req.RemoteAddr = "192.0.2.41:5000"
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, req)
+	if got := monitor.Events.Summary().ByCategory[EventSuspiciousRequest]; got != 1 {
+		t.Fatalf("raw traversal path was not observed before routing: %d", got)
+	}
+}
+
+func TestSecurityAPIAuthorizationPaginationAndValidation(t *testing.T) {
+	monitor := NewSecurityMonitor(testMonitorConfig())
+	monitor.Events.Record(SecurityEvent{Category: EventClassicalConnection, Severity: SeverityLow, SourceIP: "192.0.2.8", Description: "A classical connection was observed."})
+	handler := securityAPIHandler(monitor, operationalPrefixes([]string{"127.0.0.1/32"}))
+
+	denied := httptest.NewRecorder()
+	deniedReq := httptest.NewRequest(http.MethodGet, "/__pqshield/security/events", nil)
+	deniedReq.RemoteAddr = "192.0.2.10:9000"
+	handler.ServeHTTP(denied, deniedReq)
+	if denied.Code != http.StatusForbidden {
+		t.Fatalf("non-allowlisted source got %d", denied.Code)
+	}
+	for _, query := range []string{"?limit=0", "?limit=201", "?offset=-1", "?offset=1&offset=2", "?token=secret", "?limit=%zz"} {
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, operationalRequest(http.MethodGet, "/__pqshield/security/events"+query))
+		if response.Code != http.StatusBadRequest {
+			t.Errorf("invalid query %q returned %d", query, response.Code)
+		}
+	}
+
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, operationalRequest(http.MethodGet, "/__pqshield/security/events?limit=1&offset=0"))
+	if response.Code != http.StatusOK {
+		t.Fatalf("valid page returned %d", response.Code)
+	}
+	var page eventPage
+	if err := json.Unmarshal(response.Body.Bytes(), &page); err != nil {
+		t.Fatal(err)
+	}
+	if page.Total != 1 || len(page.Items) != 1 || page.Items[0].SourceIP != "192.0.2.8" {
+		t.Fatalf("event page inaccurate: %+v", page)
+	}
+	post := httptest.NewRecorder()
+	handler.ServeHTTP(post, operationalRequest(http.MethodPost, "/__pqshield/security/events"))
+	if post.Code != http.StatusMethodNotAllowed || post.Header().Get("Allow") != "GET, HEAD" {
+		t.Fatalf("mutation method was not rejected correctly: status=%d allow=%q", post.Code, post.Header().Get("Allow"))
+	}
+}
+
+func TestOperationalCIDRProtectsAllMonitoringRoutes(t *testing.T) {
+	cfg := &Config{Backend: "https://backend.example", Policy: "allow_classical", OperationalAllowedCIDRs: []string{"192.0.2.0/24"}}
+	cfg.applyDefaults()
+	handler, err := newHandler(cfg, newStats())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/__pqshield/", "/__pqshield/stats", "/healthz", "/readyz", "/__pqshield/security/summary"} {
+		req := operationalRequest(http.MethodGet, path)
+		req.RemoteAddr = "127.0.0.1:12345"
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, req)
+		if response.Code != http.StatusForbidden {
+			t.Errorf("non-allowlisted source accessed %s: status %d", path, response.Code)
+		}
+	}
+}
+
+func TestSecurityDashboardHooksAndProtectedEndpoints(t *testing.T) {
+	shield, _ := startShield(t, "allow_classical")
+	client := testClient(tls.X25519MLKEM768)
+	defer client.CloseIdleConnections()
+	resp, err := client.Get(shield.URL + "/__pqshield/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("dashboard inaccessible from loopback: %d", resp.StatusCode)
+	}
+	var body []byte
+	body, _ = io.ReadAll(resp.Body)
+	for _, marker := range []string{"Security events", "Cryptographic inventory", "Observed PQ adoption trend", "/__pqshield/security/summary"} {
+		if !strings.Contains(string(body), marker) {
+			t.Errorf("dashboard missing monitoring integration marker %q", marker)
+		}
+	}
+	for _, endpoint := range []string{"summary", "event-stats", "events", "inventory"} {
+		apiResp, apiErr := client.Get(shield.URL + "/__pqshield/security/" + endpoint)
+		if apiErr != nil {
+			t.Fatal(apiErr)
+		}
+		apiResp.Body.Close()
+		if apiResp.StatusCode != http.StatusOK {
+			t.Errorf("security endpoint %s returned %d", endpoint, apiResp.StatusCode)
+		}
+	}
+	inventoryResp, err := client.Get(shield.URL + "/__pqshield/security/inventory")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var inventory CryptoInventory
+	if err := json.NewDecoder(inventoryResp.Body).Decode(&inventory); err != nil {
+		t.Fatal(err)
+	}
+	inventoryResp.Body.Close()
+	if inventory.ObservedConnections == 0 {
+		t.Fatal("TLS connection inventory did not observe the dashboard client connection")
+	}
+	if inventory.CertificateSignature == "" || !strings.Contains(inventory.CertificateSignatureNote, "CertificateVerify") {
+		t.Fatalf("certificate signature is missing or not distinguished from handshake authentication: %+v", inventory)
+	}
+}
+
+func TestTLSHandshakeFailureRecordedWithoutChangingPQPolicy(t *testing.T) {
+	shield, _ := startShield(t, "require_pq")
+	classical := testClient(tls.X25519)
+	if _, err := classical.Get(shield.URL); err == nil {
+		t.Fatal("classical-only handshake unexpectedly succeeded under require_pq")
+	}
+	classical.CloseIdleConnections()
+	hybrid := testClient(tls.X25519MLKEM768)
+	defer hybrid.CloseIdleConnections()
+	resp, err := hybrid.Get(shield.URL + "/__pqshield/security/summary")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var summary ThreatSummary
+	if err := json.NewDecoder(resp.Body).Decode(&summary); err != nil {
+		t.Fatal(err)
+	}
+	if summary.TLSHandshakeFailures != 1 || summary.Events.ByCategory[EventTLSHandshakeFailure] != 1 {
+		t.Fatalf("failed TLS handshake was not recorded exactly once: %+v", summary)
+	}
+}

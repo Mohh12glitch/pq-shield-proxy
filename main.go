@@ -26,6 +26,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/signal"
@@ -42,17 +43,27 @@ var dashboardHTML []byte
 
 // Config is loaded from a JSON file (see config.example.json).
 type Config struct {
-	Listen                       string `json:"listen"`
-	Backend                      string `json:"backend"`
-	CertFile                     string `json:"cert_file"`
-	KeyFile                      string `json:"key_file"`
-	Policy                       string `json:"policy"`
-	AllowInsecureBackend         bool   `json:"allow_insecure_backend"`
-	BackendCAFile                string `json:"backend_ca_file"`
-	HealthCheckPath              string `json:"health_check_path"`
-	HealthCheckMethod            string `json:"health_check_method"`
-	HealthCheckTimeout           string `json:"health_check_timeout"`
-	BackendResponseHeaderTimeout string `json:"backend_response_header_timeout"`
+	Listen                       string   `json:"listen"`
+	Backend                      string   `json:"backend"`
+	CertFile                     string   `json:"cert_file"`
+	KeyFile                      string   `json:"key_file"`
+	Policy                       string   `json:"policy"`
+	AllowInsecureBackend         bool     `json:"allow_insecure_backend"`
+	BackendCAFile                string   `json:"backend_ca_file"`
+	HealthCheckPath              string   `json:"health_check_path"`
+	HealthCheckMethod            string   `json:"health_check_method"`
+	HealthCheckTimeout           string   `json:"health_check_timeout"`
+	BackendResponseHeaderTimeout string   `json:"backend_response_header_timeout"`
+	OperationalAllowedCIDRs      []string `json:"operational_allowed_cidrs"`
+	SecurityEventRetention       string   `json:"security_event_retention"`
+	SecurityEventMax             int      `json:"security_event_max"`
+	SecurityWindow               string   `json:"security_window"`
+	AlertCooldown                string   `json:"alert_cooldown"`
+	ClassicalAlertThreshold      int      `json:"classical_alert_threshold"`
+	TLSFailureAlertThreshold     int      `json:"tls_failure_alert_threshold"`
+	BackendFailureAlertThreshold int      `json:"backend_failure_alert_threshold"`
+	FailedRequestThreshold       int      `json:"failed_request_threshold"`
+	RequestRateThreshold         int      `json:"request_rate_threshold"`
 }
 
 func (c *Config) applyDefaults() {
@@ -76,6 +87,36 @@ func (c *Config) applyDefaults() {
 	}
 	if c.BackendResponseHeaderTimeout == "" {
 		c.BackendResponseHeaderTimeout = "30s"
+	}
+	if c.OperationalAllowedCIDRs == nil {
+		c.OperationalAllowedCIDRs = []string{"127.0.0.1/32", "::1/128"}
+	}
+	if c.SecurityEventRetention == "" {
+		c.SecurityEventRetention = "24h"
+	}
+	if c.SecurityEventMax == 0 {
+		c.SecurityEventMax = 2000
+	}
+	if c.SecurityWindow == "" {
+		c.SecurityWindow = "1m"
+	}
+	if c.AlertCooldown == "" {
+		c.AlertCooldown = "5m"
+	}
+	if c.ClassicalAlertThreshold == 0 {
+		c.ClassicalAlertThreshold = 1
+	}
+	if c.TLSFailureAlertThreshold == 0 {
+		c.TLSFailureAlertThreshold = 5
+	}
+	if c.BackendFailureAlertThreshold == 0 {
+		c.BackendFailureAlertThreshold = 3
+	}
+	if c.RequestRateThreshold == 0 {
+		c.RequestRateThreshold = 120
+	}
+	if c.FailedRequestThreshold == 0 {
+		c.FailedRequestThreshold = 5
 	}
 }
 
@@ -121,6 +162,34 @@ func (c *Config) validate() error {
 	if _, err := boundedDuration("backend_response_header_timeout", c.BackendResponseHeaderTimeout, 5*time.Minute); err != nil {
 		return err
 	}
+	if _, err := boundedDuration("security_event_retention", c.SecurityEventRetention, 30*24*time.Hour); err != nil {
+		return err
+	}
+	if _, err := boundedDuration("security_window", c.SecurityWindow, time.Hour); err != nil {
+		return err
+	}
+	if _, err := boundedDuration("alert_cooldown", c.AlertCooldown, 24*time.Hour); err != nil {
+		return err
+	}
+	if c.SecurityEventMax < 1 || c.SecurityEventMax > 100000 {
+		return errors.New("security_event_max must be between 1 and 100000")
+	}
+	for name, threshold := range map[string]int{
+		"classical_alert_threshold":       c.ClassicalAlertThreshold,
+		"tls_failure_alert_threshold":     c.TLSFailureAlertThreshold,
+		"backend_failure_alert_threshold": c.BackendFailureAlertThreshold,
+		"failed_request_threshold":        c.FailedRequestThreshold,
+		"request_rate_threshold":          c.RequestRateThreshold,
+	} {
+		if threshold < 1 || threshold > 100000 {
+			return fmt.Errorf("%s must be between 1 and 100000", name)
+		}
+	}
+	for _, cidr := range c.OperationalAllowedCIDRs {
+		if _, err := netip.ParsePrefix(cidr); err != nil {
+			return errors.New("operational_allowed_cidrs contains an invalid CIDR")
+		}
+	}
 	return nil
 }
 
@@ -147,9 +216,34 @@ func applyEnvironment(cfg *Config) error {
 		{"PQSHIELD_HEALTH_CHECK_METHOD", func(v string) { cfg.HealthCheckMethod = strings.ToUpper(v) }},
 		{"PQSHIELD_HEALTH_CHECK_TIMEOUT", func(v string) { cfg.HealthCheckTimeout = v }},
 		{"PQSHIELD_BACKEND_RESPONSE_HEADER_TIMEOUT", func(v string) { cfg.BackendResponseHeaderTimeout = v }},
+		{"PQSHIELD_SECURITY_EVENT_RETENTION", func(v string) { cfg.SecurityEventRetention = v }},
+		{"PQSHIELD_SECURITY_WINDOW", func(v string) { cfg.SecurityWindow = v }},
+		{"PQSHIELD_ALERT_COOLDOWN", func(v string) { cfg.AlertCooldown = v }},
 	} {
 		if value := os.Getenv(setting.name); value != "" {
 			setting.set(value)
+		}
+	}
+	if value := os.Getenv("PQSHIELD_OPERATIONAL_ALLOWED_CIDRS"); value != "" {
+		cfg.OperationalAllowedCIDRs = splitCSV(value)
+	}
+	for _, setting := range []struct {
+		name string
+		set  func(int)
+	}{
+		{"PQSHIELD_SECURITY_EVENT_MAX", func(v int) { cfg.SecurityEventMax = v }},
+		{"PQSHIELD_CLASSICAL_ALERT_THRESHOLD", func(v int) { cfg.ClassicalAlertThreshold = v }},
+		{"PQSHIELD_TLS_FAILURE_ALERT_THRESHOLD", func(v int) { cfg.TLSFailureAlertThreshold = v }},
+		{"PQSHIELD_BACKEND_FAILURE_ALERT_THRESHOLD", func(v int) { cfg.BackendFailureAlertThreshold = v }},
+		{"PQSHIELD_FAILED_REQUEST_THRESHOLD", func(v int) { cfg.FailedRequestThreshold = v }},
+		{"PQSHIELD_REQUEST_RATE_THRESHOLD", func(v int) { cfg.RequestRateThreshold = v }},
+	} {
+		if value := os.Getenv(setting.name); value != "" {
+			parsed, err := strconv.Atoi(value)
+			if err != nil {
+				return fmt.Errorf("%s must be an integer", setting.name)
+			}
+			setting.set(parsed)
 		}
 	}
 	if value := os.Getenv("PQSHIELD_ALLOW_INSECURE_BACKEND"); value != "" {
@@ -160,6 +254,17 @@ func applyEnvironment(cfg *Config) error {
 		cfg.AllowInsecureBackend = allow
 	}
 	return nil
+}
+
+func splitCSV(value string) []string {
+	parts := strings.Split(value, ",")
+	result := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			result = append(result, trimmed)
+		}
+	}
+	return result
 }
 
 // StatsSnapshot is a consistent copy of the counters.
@@ -309,7 +414,7 @@ func requireReadOnlyMethod(w http.ResponseWriter, r *http.Request) bool {
 }
 
 // newHandler builds the reverse proxy plus the dashboard and stats endpoints.
-func newHandler(cfg *Config, stats *Stats) (http.Handler, error) {
+func newHandler(cfg *Config, stats *Stats, monitors ...*SecurityMonitor) (http.Handler, error) {
 	cfg.applyDefaults()
 	if err := cfg.validate(); err != nil {
 		return nil, err
@@ -321,6 +426,11 @@ func newHandler(cfg *Config, stats *Stats) (http.Handler, error) {
 	// Only expose the backend scheme and authority. Paths and query parameters
 	// can contain deployment-specific or sensitive values.
 	stats.setSystemInfo(cfg.Policy, safeBackendAddress(target))
+	monitor := NewSecurityMonitor(cfg)
+	if len(monitors) > 0 && monitors[0] != nil {
+		monitor = monitors[0]
+	}
+	allowedPrefixes := operationalPrefixes(cfg.OperationalAllowedCIDRs)
 
 	// The default TLS verification behavior is retained. In particular, do not
 	// set InsecureSkipVerify: HTTPS upstream certificates must validate.
@@ -351,9 +461,16 @@ func newHandler(cfg *Config, stats *Stats) (http.Handler, error) {
 			// Replace client-supplied values rather than trusting spoofable headers.
 			pr.Out.Header.Set("X-PQ-Shield-Group", group)
 			pr.Out.Header.Set("X-PQ-Shield-PQ", fmt.Sprint(pq))
+			pr.Out = pr.Out.WithContext(context.WithValue(pr.Out.Context(), upstreamSourceKey{}, pr.In.RemoteAddr))
 		},
 		ModifyResponse: func(resp *http.Response) error {
 			stats.recordBackendResult(true)
+			monitor.RecordBackendSuccess()
+			if resp.Request != nil {
+				if remoteAddr, ok := resp.Request.Context().Value(upstreamSourceKey{}).(string); ok {
+					monitor.RecordApplicationStatus(remoteAddr, resp.StatusCode)
+				}
+			}
 			if resp.Request != nil {
 				resp.Header.Set("X-PQ-Shield", resp.Request.Header.Get("X-PQ-Shield-Group"))
 			}
@@ -363,6 +480,8 @@ func newHandler(cfg *Config, stats *Stats) (http.Handler, error) {
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, proxyErr error) {
 			if !errors.Is(proxyErr, context.Canceled) {
 				stats.recordBackendResult(false)
+				var netErr net.Error
+				monitor.RecordBackendFailure(r.RemoteAddr, errors.As(proxyErr, &netErr) && netErr.Timeout())
 			}
 			// Transport errors can include the complete upstream URL, including
 			// paths and query values. Log only the error type.
@@ -372,7 +491,16 @@ func newHandler(cfg *Config, stats *Stats) (http.Handler, error) {
 	}
 
 	mux := http.NewServeMux()
+	securityAPI := securityAPIHandler(monitor, allowedPrefixes)
+	mux.Handle("/__pqshield/security/", securityAPI)
 	mux.HandleFunc("/__pqshield/stats", func(w http.ResponseWriter, r *http.Request) {
+		if !operationalAccessAllowed(r.RemoteAddr, allowedPrefixes) {
+			operationalDenied(w)
+			return
+		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			monitor.RecordUnexpectedMethod(r.RemoteAddr, r.Method)
+		}
 		if !requireReadOnlyMethod(w, r) {
 			return
 		}
@@ -387,6 +515,13 @@ func newHandler(cfg *Config, stats *Stats) (http.Handler, error) {
 		}
 	})
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		if !operationalAccessAllowed(r.RemoteAddr, allowedPrefixes) {
+			operationalDenied(w)
+			return
+		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			monitor.RecordUnexpectedMethod(r.RemoteAddr, r.Method)
+		}
 		if !requireReadOnlyMethod(w, r) {
 			return
 		}
@@ -395,6 +530,13 @@ func newHandler(cfg *Config, stats *Stats) (http.Handler, error) {
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
+		if !operationalAccessAllowed(r.RemoteAddr, allowedPrefixes) {
+			operationalDenied(w)
+			return
+		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			monitor.RecordUnexpectedMethod(r.RemoteAddr, r.Method)
+		}
 		if !requireReadOnlyMethod(w, r) {
 			return
 		}
@@ -402,6 +544,11 @@ func newHandler(cfg *Config, stats *Stats) (http.Handler, error) {
 		defer cancel()
 		ready := backendProbe(probeCtx, transport, target, cfg)
 		stats.recordBackendResult(ready)
+		if ready {
+			monitor.RecordBackendSuccess()
+		} else {
+			monitor.RecordBackendFailure(r.RemoteAddr, false)
+		}
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		if !ready {
@@ -411,6 +558,13 @@ func newHandler(cfg *Config, stats *Stats) (http.Handler, error) {
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("/__pqshield/{$}", func(w http.ResponseWriter, r *http.Request) {
+		if !operationalAccessAllowed(r.RemoteAddr, allowedPrefixes) {
+			operationalDenied(w)
+			return
+		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			monitor.RecordUnexpectedMethod(r.RemoteAddr, r.Method)
+		}
 		if !requireReadOnlyMethod(w, r) {
 			return
 		}
@@ -424,14 +578,23 @@ func newHandler(cfg *Config, stats *Stats) (http.Handler, error) {
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		group, pq := groupInfo(r)
 		stats.record(group, pq)
+		monitor.RecordRequest(r.RemoteAddr, r.Method)
 		slog.Info("proxied request", "remote_addr", r.RemoteAddr, "method", r.Method, "key_exchange", group, "pq", pq)
 		proxy.ServeHTTP(w, r)
 	})
-	return mux, nil
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Observe the raw escaped path before ServeMux canonicalizes traversal paths.
+		monitor.RecordSuspiciousRequest(r.RemoteAddr, r.URL.EscapedPath())
+		mux.ServeHTTP(w, r)
+	}), nil
 }
 
 // newTLSConfig builds the public-facing TLS settings.
 func newTLSConfig(cfg *Config) (*tls.Config, error) {
+	return newTLSConfigWithMonitor(cfg, nil)
+}
+
+func newTLSConfigWithMonitor(cfg *Config, monitor *SecurityMonitor) (*tls.Config, error) {
 	tc := &tls.Config{MinVersion: tls.VersionTLS13}
 
 	switch cfg.Policy {
@@ -459,8 +622,46 @@ func newTLSConfig(cfg *Config) (*tls.Config, error) {
 	if err := validateServerCertificate(cert, time.Now()); err != nil {
 		return nil, err
 	}
+	if leaf, err := x509.ParseCertificate(cert.Certificate[0]); err == nil && monitor != nil {
+		monitor.SetCertificateSignature(leaf.SignatureAlgorithm.String())
+	}
 	tc.Certificates = []tls.Certificate{cert}
+	if monitor != nil {
+		policy := cfg.Policy
+		verifyConnection := tc.VerifyConnection
+		tc.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			if policy == "require_pq" && !containsHybridGroup(hello.SupportedCurves) && hello.Conn != nil {
+				monitor.MarkPolicyRejection(hello.Conn.RemoteAddr().String(), hello.SupportedCurves)
+				return nil, nil
+			}
+			connectionConfig := tc.Clone()
+			connectionConfig.GetConfigForClient = nil
+			remoteAddr := ""
+			if hello.Conn != nil {
+				remoteAddr = hello.Conn.RemoteAddr().String()
+			}
+			connectionConfig.VerifyConnection = func(state tls.ConnectionState) error {
+				if verifyConnection != nil {
+					if err := verifyConnection(state); err != nil {
+						return err
+					}
+				}
+				monitor.RecordTLSConnection(remoteAddr, state)
+				return nil
+			}
+			return connectionConfig, nil
+		}
+	}
 	return tc, nil
+}
+
+func containsHybridGroup(groups []tls.CurveID) bool {
+	for _, group := range groups {
+		if group == tls.X25519MLKEM768 {
+			return true
+		}
+	}
+	return false
 }
 
 func validateServerCertificate(cert tls.Certificate, now time.Time) error {
@@ -575,12 +776,13 @@ func main() {
 	}
 
 	stats := newStats()
-	handler, err := newHandler(cfg, stats)
+	monitor := NewSecurityMonitor(cfg)
+	handler, err := newHandler(cfg, stats, monitor)
 	if err != nil {
 		slog.Error("handler initialization failed", "error", err)
 		os.Exit(1)
 	}
-	tlsCfg, err := newTLSConfig(cfg)
+	tlsCfg, err := newTLSConfigWithMonitor(cfg, monitor)
 	if err != nil {
 		slog.Error("TLS configuration failed", "error", err)
 		os.Exit(1)
@@ -589,7 +791,7 @@ func main() {
 	srv := &http.Server{
 		Addr:              cfg.Listen,
 		Handler:           handler,
-		ErrorLog:          slog.NewLogLogger(slog.Default().Handler(), slog.LevelError),
+		ErrorLog:          securityServerLogger(monitor),
 		TLSConfig:         tlsCfg,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       60 * time.Second,

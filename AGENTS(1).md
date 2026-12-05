@@ -32,13 +32,18 @@ Style rules:
 
 | File | Purpose |
 | --- | --- |
-| `main.go` | All logic: config, TLS setup, reverse proxy, stats, endpoints, `main()` (about 365 lines) |
-| `main_test.go` | Tests, using `httptest` with a real TLS shield and a fake backend (about 218 lines) |
+| `main.go` | Configuration, TLS setup, reverse proxy, request stats and startup |
+| `security_events.go` | Event schema, bounded concurrent event storage and severity/category definitions |
+| `threat_monitor.go` | TLS inventory, threat detectors, alert thresholds/cooldowns and connection tracking |
+| `security_http.go` | CIDR authorization and JSON security APIs |
+| `security_log.go` | Structured recording of HTTP server TLS handshake failures |
+| `main_test.go`, `security_test.go` | Proxy/TLS integration tests and event, alert, API and inventory tests |
 | `dashboard.html` | Live dashboard, embedded into the binary with `//go:embed` |
 | `config.example.json` | Backward-compatible local development config |
 | `config.development.example.json` | Local development config |
 | `config.production.example.json` | Production-oriented HTTPS config template |
 | `Dockerfile`, `docker-compose.yml` | Minimal container image and local demo stack |
+| `.dockerignore` | Excludes local metadata, docs and secret files from Docker build context |
 | `go.mod` | `module pq-shield-proxy`, `go 1.25` |
 | `README.md` | User-facing docs |
 | `SECURITY.md` | Security model and deployment checklist |
@@ -58,7 +63,17 @@ Style rules:
   "health_check_path": "/",
   "health_check_method": "HEAD",
   "health_check_timeout": "3s",
-  "backend_response_header_timeout": "30s"
+  "backend_response_header_timeout": "30s",
+  "operational_allowed_cidrs": ["127.0.0.1/32", "::1/128"],
+  "security_event_retention": "24h",
+  "security_event_max": 2000,
+  "security_window": "1m",
+  "alert_cooldown": "5m",
+  "classical_alert_threshold": 1,
+  "tls_failure_alert_threshold": 5,
+  "backend_failure_alert_threshold": 3,
+  "failed_request_threshold": 5,
+  "request_rate_threshold": 120
 }
 ```
 
@@ -66,6 +81,7 @@ Style rules:
 
 ```
 go test ./...
+go test -race ./...
 go vet ./...
 gofmt -l .                              # must print nothing
 go build -o pq-shield .
@@ -97,8 +113,18 @@ To test `require_pq`, copy the example config to a new file, change `policy`, an
 | `health_check_method` | `GET` or `HEAD` used by `/readyz` | `HEAD` |
 | `health_check_timeout` | Active readiness probe timeout, maximum 30 seconds | `3s` |
 | `backend_response_header_timeout` | Maximum wait for upstream response headers, maximum 5 minutes | `30s` |
+| `operational_allowed_cidrs` | Peer IP ranges allowed to access dashboard, stats, health and security APIs | loopback only |
+| `security_event_retention` | Event age limit, maximum 30 days | `24h` |
+| `security_event_max` | Maximum retained events, 1–100000 | `2000` |
+| `security_window` | Threshold counting window, maximum one hour | `1m` |
+| `alert_cooldown` | Minimum time between repeated alerts, maximum 24 hours | `5m` |
+| `classical_alert_threshold` | Classical TLS connections before an alert | `1` |
+| `tls_failure_alert_threshold` | TLS handshake failures per source before an alert | `5` |
+| `backend_failure_alert_threshold` | Backend failures before an availability alert | `3` |
+| `failed_request_threshold` | 401/403/404 responses per source before an event/alert | `5` |
+| `request_rate_threshold` | Requests per source during `security_window` before an alert | `120` |
 
-`Config.validate` rejects: an unknown policy, a relative or hostless backend URL, a scheme other than http or https, embedded credentials, a URL fragment, `http://` without the opt-in flag, only one of cert or key, unsafe probe paths/methods, and invalid timeouts. Environment variables prefixed with `PQSHIELD_` override corresponding JSON fields; see README for the full list.
+`Config.validate` rejects: an unknown policy, a relative or hostless backend URL, a scheme other than http or https, embedded credentials, a URL fragment, `http://` without the opt-in flag, only one of cert or key, unsafe probe paths/methods, invalid timeouts, invalid CIDRs and out-of-range monitoring bounds. Environment variables prefixed with `PQSHIELD_` override corresponding JSON fields; see README for the full list.
 
 ## 6. Security invariants (do not change without explicit approval)
 
@@ -122,26 +148,29 @@ Each of these is deliberate and, where noted, covered by a test. If a task requi
 11. The dashboard route uses the exact-match pattern `/__pqshield/{$}`. Do not "simplify" it, or it will swallow every path under `/__pqshield/`.
 12. The stats JSON field names (`started`, `total_requests`, `pq_protected`, `classical_only`, `by_key_exchange_group`, `policy`, `tls_version`, `backend`, `backend_status`, `backend_checked_at`) are a public contract with the dashboard. Rename one only if you update `dashboard.html` and the tests in the same change. `backend_status` is `awaiting_request`, `connected` or `unavailable`.
     `TestDashboardServedAndDoesNotCountAsTraffic` also requires the served page to contain the text `Security overview` (it is in the `<title>`), so keep it. The dashboard may use only inline CSS and JS and same-origin `fetch`: the CSP blocks external fonts, images (including `data:` URLs), scripts and requests. Show only real counters, never estimated or placeholder numbers.
+13. All operational endpoints use `operational_allowed_cidrs`, defaulting to loopback. Check the TCP peer address; never trust forwarded IP headers for authorization. This does not provide user authentication.
+14. Security events must not store request URLs, query strings or bodies. Keep event count, metadata size, detector state and adoption samples bounded. Event source IPs require restricted API access.
+15. The crypto inventory distinguishes observed negotiated TLS version/key-exchange group from the signature algorithm encoded in the configured certificate. Do not claim the latter is the per-connection CertificateVerify scheme or post-quantum authentication.
 
 **Concurrency and counting**
-13. All stats access goes through the mutex. `snapshot()` returns a lock-free copy including a copied `ByGroup` map. Tested. Never return a struct that contains the mutex.
-14. Counters count HTTP requests, not visitors or TLS handshakes. Say so in any UI or doc text.
+16. All stats, event store and inventory access goes through their mutexes. Snapshot methods return copies of maps/slices. Never return a struct that contains a mutex.
+17. Existing dashboard counters count HTTP requests; crypto inventory counts completed TLS connections. Do not conflate them.
 
 **Hardening**
-15. Keep `ReadHeaderTimeout`, `IdleTimeout`, `MaxHeaderBytes`, and the backend transport timeouts (dial, TLS handshake, response header).
-16. `/healthz` is process liveness; `/readyz` actively probes the configured backend path and returns generic status only. The configured path/method must be safe for repeated requests.
+18. Keep `ReadHeaderTimeout`, `IdleTimeout`, `MaxHeaderBytes`, and backend transport timeouts (dial, TLS handshake, response header).
+19. `/healthz` is process liveness; `/readyz` actively probes the configured backend path and returns generic status only. The configured path/method must be safe for repeated requests.
 
 ## 7. Code and test rules
 
 - Run `gofmt`. Keep functions small and named for what they do. Comment the *why* on security-relevant lines.
-- Every behaviour change needs a test in `main_test.go`. Reuse `startShield(t, policy)` and `testClient(curves...)`.
+- Every behaviour change needs a test in `main_test.go` or `security_test.go`. Reuse `startShield(t, policy)` and `testClient(curves...)` for TLS integration.
 - Tests must be deterministic and run offline.
 - Do not log secrets, private keys, request bodies, or backend URLs that could contain credentials.
 - Update `README.md`, `SECURITY.md`, `config.example.json` and the tables in this file in the same change as the code.
 - Do not add a dependency unless the owner approves it and you state the reason (for example `golang.org/x/crypto/acme/autocert` for Let's Encrypt).
 
 **Definition of done** for any task:
-1. `go test ./...`, `go vet ./...` and `gofmt -l .` are all clean.
+1. `go test ./...`, `go test -race ./...`, `go vet ./...` and `gofmt -l .` are all clean.
 2. New or changed behaviour has a test.
 3. Docs match the code.
 4. `git status` shows no binaries, keys, certificates or scratch configs.
@@ -161,26 +190,23 @@ If a secret was ever committed, tell the owner immediately. Deleting it in a lat
 
 Status as of the last review of the repo. Check the code before assuming something is still missing.
 
-**Done:** hybrid ML-KEM TLS listener, two policy modes, reverse proxy, per-request key-exchange logging, JSON stats, live dashboard, config validation, backend readiness/liveness checks, environment configuration, Docker templates, automated tests, README, SECURITY.md, `.gitignore`.
+**Done:** hybrid ML-KEM TLS listener, two policy modes, reverse proxy, JSON request stats and dashboard, backend readiness/liveness checks, bounded security events, TLS connection inventory, local threshold/cooldown alerts, CIDR-protected monitoring APIs, Docker templates and automated tests.
 
 **To do, in the owner's order of interest:**
 
 1. **Real browser test.** Chrome and Firefox both offer ML-KEM hybrid. Confirm `X25519MLKEM768` shows in the stats and take a screenshot for the README.
 
 2. **Docker.**
-   - Multi-stage build: `golang:1.25` builder, `CGO_ENABLED=0`, tiny final image (distroless static or scratch), non-root user, `EXPOSE 8443`.
-   - Add a `.dockerignore`.
-   - Build for `amd64` and `arm64`, publish to GHCR (https://ghcr.io) or Docker Hub (https://hub.docker.com).
-   - Document that inside a container `127.0.0.1` is the container itself, so `backend` must be the real backend address, and that certificates and the config file are mounted in.
-   - Docker may be unavailable in your sandbox. If so, say so and ask the owner to run the build and paste the output.
+   - The local image, `.dockerignore` and Compose demo exist. Build and validate the image when a Docker daemon is available.
+   - Multi-platform publishing to GHCR (https://ghcr.io) or Docker Hub (https://hub.docker.com) remains a release task.
 
 3. **Let's Encrypt.** Automatic certificates through `golang.org/x/crypto/acme/autocert` (https://pkg.go.dev/golang.org/x/crypto/acme/autocert) or certmagic (https://github.com/caddyserver/certmagic). Needs a domain and a VPS with ports 80 and 443 to test.
 
-4. **Rejected-visitors counter.** Careful: in `require_pq` a classical-only client fails during the TLS handshake, before any HTTP handler runs, so the normal request counter never sees it. Count it at handshake level, for example in `tls.Config.GetConfigForClient`, which can inspect the client's offered groups. Add the field to the stats JSON, the dashboard and the tests together.
+4. **Request and connection analytics.** The security monitor records handshake failures separately from proxied HTTP request counters. Keep those measures distinct if adding new dashboard totals.
 
 5. **Repo polish.** Add a LICENSE (ask the owner which one), a repo description and topics, and a GitHub Actions workflow that runs `go test`, `go vet` and `gofmt -l .` on every push.
 
-6. **Access control for `/__pqshield/`.** It is open on the public listener today and the docs tell operators to restrict it with network controls. A built-in option (separate admin listener or a token) would be a real improvement.
+6. **Stronger operator authentication.** Operational routes now have a TCP-peer CIDR allowlist, defaulting to loopback. This is network filtering, not user authentication. A separate admin listener or authenticated session/token would be a distinct future architecture change.
 
 **Known limitations to keep documenting honestly:** certificates are classical, counters live in memory and reset on restart, the dashboard is an operational metric and not an audit log, and there is no rate limiting.
 

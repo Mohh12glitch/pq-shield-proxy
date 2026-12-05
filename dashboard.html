@@ -51,6 +51,26 @@ text{font-family:inherit;fill:var(--text)}
 .row span:first-child{color:var(--text);overflow-wrap:anywhere}.row span:last-child{color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap}
 .empty{padding:8px 0;color:var(--quiet);font-size:13px}
 .note{margin:16px 2px 0;color:var(--quiet);font-size:12px;line-height:1.6}
+.monitor{margin-top:20px;border:1px solid var(--line);border-radius:14px;background:#091122;padding:16px}
+.monitor-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px}
+.monitor-head h2{margin:0;font-size:16px;font-weight:600}
+.threat-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;margin-bottom:16px}
+.threat-card{border:1px solid var(--line);border-radius:10px;background:#0b1428;padding:12px}
+.threat-card span{display:block;color:var(--quiet);font-size:11px;letter-spacing:.08em;text-transform:uppercase}
+.threat-card strong{display:block;margin-top:5px;font-size:21px;font-variant-numeric:tabular-nums}
+.activity{display:grid;gap:8px}
+.event{display:grid;grid-template-columns:90px 1fr auto;align-items:start;gap:12px;padding:9px 0;border-top:1px solid #15223d;font-size:12px}
+.event:first-child{border-top:0}
+.severity{display:inline-flex;width:max-content;border-radius:999px;padding:3px 8px;font-size:10px;font-weight:650;text-transform:uppercase;letter-spacing:.05em;background:#17233a;color:var(--muted)}
+.severity.critical,.severity.high{background:#3a1923;color:#ff858b}.severity.medium{background:#382b17;color:#ffc56b}.severity.low{background:#142b2b;color:#71dfc5}
+.event-desc{color:var(--text);line-height:1.5}.event-meta{display:block;color:var(--quiet);margin-top:3px}.event-time{color:var(--quiet);white-space:nowrap;font-variant-numeric:tabular-nums}
+.crypto-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;margin:14px 0}
+.crypto-card{border:1px solid var(--line);border-radius:10px;background:#0b1428;padding:13px}
+.crypto-card h3{margin:0 0 8px;font-size:12px;color:var(--muted);font-weight:600}
+.crypto-row{display:flex;justify-content:space-between;gap:12px;padding:6px 0;border-top:1px solid #15223d;font-size:12px}
+.crypto-row strong{font-variant-numeric:tabular-nums}
+.trend{width:100%;height:130px;display:block;border-top:1px solid #15223d;margin-top:8px}
+.access-note{color:var(--amber)}
 .inv{padding:6px 16px 10px}
 .grow{display:grid;grid-template-columns:minmax(150px,1.1fr) 2fr 90px 60px;gap:14px;align-items:center;padding:12px 0;border-top:1px solid #15223d;font-size:13px}
 .grow:first-child{border-top:0}
@@ -98,7 +118,19 @@ text{font-family:inherit;fill:var(--text)}
 
 <section id="p-inv" role="tabpanel" aria-labelledby="t-inv" hidden>
   <div class="inv" id="inv" aria-live="polite"></div>
+  <h2 class="note">Cryptographic inventory</h2>
+  <div class="crypto-grid" id="crypto-details" aria-live="polite"></div>
+  <section class="monitor" aria-labelledby="trend-title">
+    <div class="monitor-head"><h2 id="trend-title">Observed PQ adoption trend</h2><span class="note">Completed client TLS connections</span></div>
+    <div id="trend-empty" class="empty">Waiting for observed TLS connections.</div>
+    <svg id="adoption-trend" class="trend" viewBox="0 0 600 130" role="img" aria-label="Historical percentage of observed connections using hybrid post-quantum key exchange"></svg>
+  </section>
   <p class="note">Every key-exchange group negotiated on the public listener. Groups containing ML-KEM use hybrid post-quantum key exchange.</p>
+</section>
+<section class="monitor" aria-labelledby="security-title">
+  <div class="monitor-head"><h2 id="security-title">Security events</h2><span id="monitor-state" class="note" role="status" aria-live="polite">Loading observed security data…</span></div>
+  <div class="threat-grid" id="threat-stats"></div>
+  <div class="activity" id="security-events" aria-live="polite"></div>
 </section>
 <p class="note" id="err" role="status" aria-live="polite"></p>
 </div>
@@ -127,7 +159,7 @@ text{font-family:inherit;fill:var(--text)}
   const cut = (v, n) => v.length > n ? v.slice(0, n - 1) + '…' : v;
   const isPQ = name => name.includes('MLKEM');
   const statusText = v => v === 'connected' ? 'Connected' : v === 'unavailable' ? 'Unavailable' : 'Awaiting first request';
-  let last = null, started = null, lastOK = null, lastSnapshot = '';
+  let last = null, started = null, lastOK = null, lastSnapshot = '', lastSecuritySnapshot = '', securityPollInFlight = false;
 
   function showTab(which) {
     for (const [t, p, on] of [['t-ov', 'p-ov', which === 'ov'], ['t-inv', 'p-inv', which === 'inv']]) {
@@ -293,6 +325,126 @@ text{font-family:inherit;fill:var(--text)}
     $('pol').textContent = d.policy || 'Unknown';
   }
 
+  function metric(parent, label, value) {
+    const card = h('div', 'threat-card', null, parent);
+    h('span', null, label, card);
+    h('strong', null, fmt.format(Number(value) || 0), card);
+  }
+
+  function renderSecurity(summary, page) {
+    const stats = $('threat-stats'); stats.replaceChildren();
+    const events = summary.events || {total: 0, by_severity: {}};
+    metric(stats, 'Retained events', events.total);
+    metric(stats, 'High severity', (events.by_severity || {}).High || 0);
+    metric(stats, 'TLS failures', summary.tls_handshake_failures);
+    metric(stats, 'Backend failures', summary.backend_failures);
+    metric(stats, 'Backend timeouts', summary.backend_timeouts);
+    metric(stats, 'Backend 5xx', summary.backend_response_failures);
+    metric(stats, 'Alerts emitted', summary.alerts_emitted);
+    const list = $('security-events'); list.replaceChildren();
+    if (!page.items || page.items.length === 0) { h('div', 'empty', 'No security events recorded.', list); return; }
+    for (const item of page.items) {
+      const row = h('article', 'event', null, list);
+      const severity = h('span', 'severity ' + String(item.severity || '').toLowerCase(), item.severity || 'Informational', row);
+      severity.setAttribute('aria-label', 'Severity: ' + (item.severity || 'Informational'));
+      const body = h('div', 'event-desc', item.description || item.category || 'Observed event', row);
+      const meta = item.source_ip ? 'Source ' + item.source_ip : '';
+      const details = Object.entries(item.metadata || {}).filter(([key]) => key !== 'alert_key').map(([key, value]) => key.replaceAll('_', ' ') + ': ' + value);
+      if (meta || details.length) h('span', 'event-meta', [meta, ...details].filter(Boolean).join(' · '), body);
+      const time = item.timestamp ? new Date(item.timestamp) : null;
+      h('time', 'event-time', time && !Number.isNaN(time.getTime()) ? time.toLocaleString() : 'Time unavailable', row);
+    }
+  }
+
+  function cryptoRow(parent, label, value) {
+    const row = h('div', 'crypto-row', null, parent);
+    h('span', null, label, row);
+    h('strong', null, String(value), row);
+  }
+
+  function renderCrypto(inventory) {
+    const details = $('crypto-details'); details.replaceChildren();
+    const counts = [
+      ['TLS versions', inventory.tls_versions || {}],
+      ['Key-exchange connections', inventory.key_exchange_groups || {}]
+    ];
+    for (const [title, values] of counts) {
+      const card = h('div', 'crypto-card', null, details); h('h3', null, title, card);
+      const keys = Object.keys(values).sort();
+      if (!keys.length) h('div', 'empty', 'No completed connections observed.', card);
+      for (const key of keys) cryptoRow(card, key, fmt.format(values[key]));
+    }
+    const cert = h('div', 'crypto-card', null, details); h('h3', null, 'Certificate signature', cert);
+    cryptoRow(cert, 'Configured certificate', inventory.listener_certificate_signature_algorithm || 'Unavailable');
+    h('div', 'event-meta', inventory.certificate_signature_note || '', cert);
+    const adoption = h('div', 'crypto-card', null, details); h('h3', null, 'Historical PQ adoption', adoption);
+    cryptoRow(adoption, 'Observed connections', fmt.format(inventory.observed_connections || 0));
+    cryptoRow(adoption, 'Hybrid PQ share', inventory.pq_adoption_percent == null ? 'Unavailable' : Number(inventory.pq_adoption_percent).toFixed(1) + '%');
+    h('div', 'event-meta', inventory.key_exchange_observation_note || '', adoption);
+
+    const samples = inventory.pq_adoption_trend || [], svg = $('adoption-trend'); svg.replaceChildren();
+    $('trend-empty').hidden = samples.length > 0;
+    if (!samples.length) return;
+    const NS = 'http://www.w3.org/2000/svg';
+    for (const value of [0, 50, 100]) {
+      const y = 112 - value * 1.02;
+      const grid = document.createElementNS(NS, 'line');
+      grid.setAttribute('x1', '24'); grid.setAttribute('x2', '590'); grid.setAttribute('y1', String(y)); grid.setAttribute('y2', String(y));
+      grid.setAttribute('stroke', '#1b2a47'); grid.setAttribute('stroke-width', '1');
+      svg.appendChild(grid);
+      const label = document.createElementNS(NS, 'text');
+      label.setAttribute('x', '1'); label.setAttribute('y', String(y + 4)); label.setAttribute('fill', '#8a9bbd'); label.setAttribute('font-size', '10');
+      label.textContent = value + '%'; svg.appendChild(label);
+    }
+    const line = document.createElementNS(NS, 'polyline');
+    const points = samples.map((sample, index) => {
+      const x = samples.length === 1 ? 300 : 20 + index * 560 / (samples.length - 1);
+      const y = 112 - Math.max(0, Math.min(100, Number(sample.pq_adoption_percent) || 0)) * 1.02;
+      return `${x},${y}`;
+    }).join(' ');
+    line.setAttribute('points', points); line.setAttribute('fill', 'none'); line.setAttribute('stroke', '#2fe0c0'); line.setAttribute('stroke-width', '2.5');
+    svg.appendChild(line);
+    for (const [index, sample] of samples.entries()) {
+      const circle = document.createElementNS(NS, 'circle');
+      const x = samples.length === 1 ? 300 : 20 + index * 560 / (samples.length - 1);
+      const y = 112 - Math.max(0, Math.min(100, Number(sample.pq_adoption_percent) || 0)) * 1.02;
+      circle.setAttribute('cx', String(x)); circle.setAttribute('cy', String(y)); circle.setAttribute('r', '3'); circle.setAttribute('fill', '#2fe0c0');
+      const title = document.createElementNS(NS, 'title');
+      title.textContent = new Date(sample.timestamp).toLocaleString() + ': ' + Number(sample.pq_adoption_percent).toFixed(1) + '% from ' + fmt.format(sample.observed_connections) + ' observed connections';
+      circle.appendChild(title);
+      svg.appendChild(circle);
+    }
+  }
+
+  async function pollSecurity() {
+    if (securityPollInFlight) return;
+    securityPollInFlight = true;
+    try {
+      const paths = ['/__pqshield/security/summary', '/__pqshield/security/events?limit=8', '/__pqshield/security/inventory'];
+      const responses = await Promise.all(paths.map(path => fetch(path, {cache: 'no-store', headers: {Accept: 'application/json'}})));
+      if (responses.some(response => !response.ok)) throw new Error('Security API unavailable');
+      const [summary, page, inventory] = await Promise.all(responses.map(response => response.json()));
+      const signature = JSON.stringify([summary, page, inventory]);
+      if (signature !== lastSecuritySnapshot) {
+        renderSecurity(summary, page);
+        renderCrypto(inventory);
+        lastSecuritySnapshot = signature;
+      }
+      $('monitor-state').textContent = 'Live observations · updates every 2 seconds';
+      $('monitor-state').classList.remove('access-note');
+    } catch (_) {
+      $('monitor-state').textContent = 'Security monitoring unavailable or access restricted';
+      $('monitor-state').classList.add('access-note');
+      if (!lastSecuritySnapshot) {
+        $('threat-stats').replaceChildren(); $('security-events').replaceChildren();
+        h('div', 'empty', 'No security data is shown until the protected monitoring API is reachable.', $('security-events'));
+        $('crypto-details').replaceChildren();
+      }
+    } finally {
+      securityPollInFlight = false;
+    }
+  }
+
   async function poll() {
     try {
       const r = await fetch('/__pqshield/stats', {cache: 'no-store', headers: {Accept: 'application/json'}});
@@ -314,6 +466,7 @@ text{font-family:inherit;fill:var(--text)}
       $('err').textContent = lastOK ? 'Unable to refresh. Showing the last update from ' + lastOK.toLocaleTimeString() + '.' : 'Unable to reach proxy stats. Retrying automatically.';
       if (!last) $('load').textContent = 'Stats unavailable. Retrying automatically…';
     }
+    pollSecurity();
     window.setTimeout(poll, 2000);
   }
   fit();

@@ -40,17 +40,19 @@ func startShield(t *testing.T, policy string) (*httptest.Server, *Stats) {
 	}
 
 	stats := newStats()
-	handler, err := newHandler(cfg, stats)
+	monitor := NewSecurityMonitor(cfg)
+	handler, err := newHandler(cfg, stats, monitor)
 	if err != nil {
 		t.Fatal(err)
 	}
-	tlsCfg, err := newTLSConfig(cfg)
+	tlsCfg, err := newTLSConfigWithMonitor(cfg, monitor)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	shield := httptest.NewUnstartedServer(handler)
 	shield.TLS = tlsCfg
+	shield.Config.ErrorLog = securityServerLogger(monitor)
 	shield.StartTLS()
 	t.Cleanup(shield.Close)
 	return shield, stats
@@ -253,7 +255,7 @@ func TestStatsEndpointIncludesSafeSystemInformation(t *testing.T) {
 	}
 
 	recorder := httptest.NewRecorder()
-	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/__pqshield/stats", nil))
+	handler.ServeHTTP(recorder, operationalRequest(http.MethodGet, "/__pqshield/stats"))
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d", recorder.Code)
 	}
@@ -552,7 +554,7 @@ func TestHealthAndReadinessEndpoints(t *testing.T) {
 	}
 	for _, path := range []string{"/healthz", "/readyz"} {
 		recorder := httptest.NewRecorder()
-		handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, path, nil))
+		handler.ServeHTTP(recorder, operationalRequest(http.MethodGet, path))
 		if recorder.Code != http.StatusNoContent {
 			t.Fatalf("%s returned %d, want 204", path, recorder.Code)
 		}
@@ -566,12 +568,12 @@ func TestHealthAndReadinessEndpoints(t *testing.T) {
 
 	backend.Close()
 	ready := httptest.NewRecorder()
-	handler.ServeHTTP(ready, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	handler.ServeHTTP(ready, operationalRequest(http.MethodGet, "/readyz"))
 	if ready.Code != http.StatusServiceUnavailable || !strings.Contains(ready.Body.String(), "not ready") {
 		t.Fatalf("unavailable backend readiness response: %d %q", ready.Code, ready.Body.String())
 	}
 	live := httptest.NewRecorder()
-	handler.ServeHTTP(live, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	handler.ServeHTTP(live, operationalRequest(http.MethodGet, "/healthz"))
 	if live.Code != http.StatusNoContent {
 		t.Fatalf("liveness should not depend on backend: got %d", live.Code)
 	}
@@ -601,7 +603,7 @@ func TestTrustedHTTPSBackendAndActiveProbe(t *testing.T) {
 		t.Fatal(err)
 	}
 	ready := httptest.NewRecorder()
-	handler.ServeHTTP(ready, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	handler.ServeHTTP(ready, operationalRequest(http.MethodGet, "/readyz"))
 	if ready.Code != http.StatusNoContent {
 		t.Fatalf("trusted HTTPS readiness probe failed: %d %q", ready.Code, ready.Body.String())
 	}
@@ -610,6 +612,12 @@ func TestTrustedHTTPSBackendAndActiveProbe(t *testing.T) {
 	if response.Code != http.StatusOK || response.Body.String() != "legacy application response" {
 		t.Fatalf("trusted HTTPS backend proxy response: %d %q", response.Code, response.Body.String())
 	}
+}
+
+func operationalRequest(method, target string) *http.Request {
+	req := httptest.NewRequest(method, target, nil)
+	req.RemoteAddr = "127.0.0.1:12345"
+	return req
 }
 
 func TestBackendTimeoutAndUnavailable(t *testing.T) {
@@ -716,6 +724,9 @@ func TestEnvironmentConfigurationAndProbeValidation(t *testing.T) {
 	t.Setenv("PQSHIELD_HEALTH_CHECK_METHOD", "get")
 	t.Setenv("PQSHIELD_HEALTH_CHECK_PATH", "/ready")
 	t.Setenv("PQSHIELD_ALLOW_INSECURE_BACKEND", "false")
+	t.Setenv("PQSHIELD_OPERATIONAL_ALLOWED_CIDRS", "127.0.0.1/32, 192.0.2.0/24")
+	t.Setenv("PQSHIELD_SECURITY_EVENT_MAX", "750")
+	t.Setenv("PQSHIELD_FAILED_REQUEST_THRESHOLD", "4")
 	cfg, err := loadConfig("")
 	if err != nil {
 		t.Fatal(err)
@@ -723,11 +734,19 @@ func TestEnvironmentConfigurationAndProbeValidation(t *testing.T) {
 	if cfg.Listen != "127.0.0.1:9443" || cfg.Policy != "require_pq" || cfg.HealthCheckMethod != http.MethodGet || cfg.HealthCheckPath != "/ready" {
 		t.Fatalf("environment config was not applied: %+v", cfg)
 	}
+	if cfg.SecurityEventMax != 750 || cfg.FailedRequestThreshold != 4 || len(cfg.OperationalAllowedCIDRs) != 2 {
+		t.Fatalf("monitoring environment config was not applied: %+v", cfg)
+	}
 	for _, probePath := range []string{"https://evil.invalid/", "//evil.invalid", "/health?secret=yes", "/health#fragment"} {
 		bad := *cfg
 		bad.HealthCheckPath = probePath
 		if err := bad.validate(); err == nil {
 			t.Errorf("accepted unsafe health probe path %q", probePath)
 		}
+	}
+	badCIDR := *cfg
+	badCIDR.OperationalAllowedCIDRs = []string{"not-a-cidr"}
+	if err := badCIDR.validate(); err == nil {
+		t.Fatal("accepted invalid operational CIDR")
 	}
 }

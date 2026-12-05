@@ -25,6 +25,22 @@ implementation.
 - `/healthz` is a process liveness check. `/readyz` actively sends the configured
   GET or HEAD request to the backend, with a bounded timeout, and returns only
   generic readiness status. The readiness route is not a passive check.
+- Operational routes, including the dashboard, stats, health, readiness and
+  security APIs, compare the TCP peer IP against `operational_allowed_cidrs`.
+  The default permits loopback only. This is network filtering, not user
+  authentication; forwarded headers are deliberately ignored for this check.
+- Security events are retained in a concurrency-safe bounded in-memory store.
+  Event metadata excludes request URLs, query strings and bodies. Source IPs
+  are included where observed, so keep the security API restricted.
+- TLS inventory counts completed public TLS connections and reports negotiated
+  protocol/group separately from the configured certificate's encoded
+  signature algorithm. It does not claim to observe per-connection
+  CertificateVerify signatures.
+- Classical connections, backend errors, TLS failures, unusual methods and
+  suspicious path markers are recorded as observations. An uncommon method is
+  informational; pattern matching does not claim that an attacker is present.
+- Alert events are emitted locally after configured thresholds and cooldowns.
+  There is no external notification or persistent event store.
 - Structured logs include request method, remote address, negotiated group and
   PQ flag, but do not include request paths, query strings, bodies or backend
   URLs with paths and queries.
@@ -36,7 +52,8 @@ Certificate signature algorithms are a separate security property.
 
 - Use a valid public certificate and private key.
 - Use HTTPS for the backend unless it is on a trusted local network.
-- Restrict access to `/__pqshield/` and `/__pqshield/stats`.
+- Configure `operational_allowed_cidrs` for the administrative and monitoring
+  peer addresses, and add firewall controls where a load balancer is involved.
 - Restrict `/healthz` and `/readyz` too when probe status should be private.
 - Configure `health_check_path` to a safe endpoint. A readiness call creates a
   backend request, and the default `HEAD /` may not be supported by every app.

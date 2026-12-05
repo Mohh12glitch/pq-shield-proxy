@@ -77,6 +77,16 @@ are used. Environment variables override JSON values. Supported names are:
 | `PQSHIELD_HEALTH_CHECK_METHOD` | `health_check_method` |
 | `PQSHIELD_HEALTH_CHECK_TIMEOUT` | `health_check_timeout` |
 | `PQSHIELD_BACKEND_RESPONSE_HEADER_TIMEOUT` | `backend_response_header_timeout` |
+| `PQSHIELD_OPERATIONAL_ALLOWED_CIDRS` | `operational_allowed_cidrs` (comma-separated CIDRs) |
+| `PQSHIELD_SECURITY_EVENT_RETENTION` | `security_event_retention` |
+| `PQSHIELD_SECURITY_EVENT_MAX` | `security_event_max` |
+| `PQSHIELD_SECURITY_WINDOW` | `security_window` |
+| `PQSHIELD_ALERT_COOLDOWN` | `alert_cooldown` |
+| `PQSHIELD_CLASSICAL_ALERT_THRESHOLD` | `classical_alert_threshold` |
+| `PQSHIELD_TLS_FAILURE_ALERT_THRESHOLD` | `tls_failure_alert_threshold` |
+| `PQSHIELD_BACKEND_FAILURE_ALERT_THRESHOLD` | `backend_failure_alert_threshold` |
+| `PQSHIELD_FAILED_REQUEST_THRESHOLD` | `failed_request_threshold` |
+| `PQSHIELD_REQUEST_RATE_THRESHOLD` | `request_rate_threshold` |
 
 Boolean values use `true` or `false`. The readiness probe accepts only GET or
 HEAD and an absolute path without a query string or fragment. Its default is
@@ -133,16 +143,50 @@ system CA certificates for verified HTTPS upstreams.
 - `/healthz` — liveness check; returns 204 while the proxy process is serving.
 - `/readyz` — active readiness check; sends the configured GET or HEAD request
   to the backend and returns 204 for a 2xx backend response, otherwise 503.
+- `/__pqshield/security/summary` — threat counters and event category/severity
+  totals.
+- `/__pqshield/security/event-stats` — event totals and monitoring counters.
+- `/__pqshield/security/events?limit=50&offset=0` — recent events, newest first
+  (`limit` 1–200; `offset` 0–1,000,000).
+- `/__pqshield/security/inventory` — observed TLS versions, key-exchange groups,
+  connection totals and process-local PQ adoption samples.
+
+All dashboard, stats, health, readiness and security API routes use the
+`operational_allowed_cidrs` source-address allowlist. It defaults to loopback
+only; configure the operator or monitoring network explicitly for remote use.
+The check uses the TCP peer address, not client-supplied forwarding headers. A
+load balancer therefore needs to be included in the allowlist and separately
+protect access to the proxy. These routes have no user authentication.
 
 Health and readiness responses do not expose backend URLs or error details.
-These routes are on the public listener and should be restricted by firewall or
-an access-control layer where required. Probe traffic does not increment the
-proxied request count, but readiness updates the backend connection status.
+Probe traffic does not increment proxied request counts, but readiness updates
+backend status and threat monitoring.
+
+Threat monitoring records completed TLS connection versions/groups, failed
+handshakes, classical-only connections, backend transport failures/timeouts,
+repeated authorization/not-found responses, unusual methods, clearly suspicious
+path encodings/traversal markers and per-source request-rate threshold events.
+Ordinary methods are accepted; uncommon methods are informational observations.
+Patterns are recorded by rule ID, not by saving the request URL, query or body.
+Threshold events are rate-limited by `alert_cooldown`; no external notification
+service is contacted.
+
+`security_event_max` bounds retained records and `security_event_retention`
+expires old entries. Default alert thresholds are one classical connection,
+five failed TLS handshakes, three backend failures, five repeated 401/403/404
+responses, and 120 requests per source per `security_window`.
 
 The dashboard reports HTTP request counts grouped by the key-exchange group
 negotiated on each client connection. It does not count unique users or TLS
 handshakes. Counters are in memory and reset at restart; they are operational
 metrics, not an audit log.
+
+The separate cryptographic inventory counts completed TLS connections. It
+reports the certificate signature algorithm encoded in the configured listener
+certificate separately from observed negotiated TLS versions and key-exchange
+groups. It does not observe each connection's CertificateVerify signature
+scheme. PQ adoption samples are process-local, minute-bucketed snapshots from
+real completed connections and reset at restart.
 
 ## Testing and validation
 
@@ -159,13 +203,23 @@ docker build -t pq-shield-proxy:local .
 The tests cover hybrid negotiation and classical policy behavior, HTTP and
 verified HTTPS backends, proxy header handling, readiness/liveness, backend
 failure and timeout, larger bodies, concurrent requests, dashboard statistics,
-configuration, and graceful shutdown.
+configuration, graceful shutdown, event retention and concurrency, TLS
+inventory, conservative threat observations, alert thresholds/cooldowns,
+operational CIDR access control, API pagination and dashboard monitoring.
 
 ## Known limitations
 
 - TLS authentication still uses classical certificates and signatures.
 - Statistics are in-memory and reset when the process restarts.
 - Dashboard and health routes have no built-in authentication or rate limiting.
+- The operational CIDR allowlist is network access control, not user
+  authentication. Configure it for the peer address visible to the proxy; do
+  not trust forwarded IP headers for this decision.
+- TLS handshake failure records use Go HTTP server handshake errors, with
+  explicit detection for `require_pq` classical-only rejections. Raw TLS errors
+  are not stored in events.
+- Events, cooldown state, counters and adoption history are in memory and reset
+  when the process restarts. Alerts are local events only.
 - An active readiness probe can trigger application behavior on its configured
   path; use a safe endpoint and method.
 - The proxy does not automatically provision or renew public certificates.

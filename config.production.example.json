@@ -9,5 +9,15 @@
   "health_check_path": "/healthz",
   "health_check_method": "HEAD",
   "health_check_timeout": "3s",
-  "backend_response_header_timeout": "30s"
+  "backend_response_header_timeout": "30s",
+  "operational_allowed_cidrs": ["127.0.0.1/32", "::1/128"],
+  "security_event_retention": "24h",
+  "security_event_max": 10000,
+  "security_window": "1m",
+  "alert_cooldown": "5m",
+  "classical_alert_threshold": 1,
+  "tls_failure_alert_threshold": 5,
+  "backend_failure_alert_threshold": 3,
+  "failed_request_threshold": 5,
+  "request_rate_threshold": 120
 }

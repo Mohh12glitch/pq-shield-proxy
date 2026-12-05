@@ -8,10 +8,11 @@ services:
     depends_on:
       - backend
     ports:
-      - "8443:8443"
+      - "127.0.0.1:8443:8443"
     volumes:
       - ./config.development.example.json:/etc/pqshield/config.json:ro
     environment:
       PQSHIELD_BACKEND: http://backend:80
       PQSHIELD_ALLOW_INSECURE_BACKEND: "true"
+      PQSHIELD_OPERATIONAL_ALLOWED_CIDRS: "127.0.0.1/32,::1/128,172.16.0.0/12"
     restart: unless-stopped
