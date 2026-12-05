@@ -1,13 +1,14 @@
 // PQ Shield Proxy
 //
-// Sits in front of a legacy (classical-only) server and terminates TLS using
-// hybrid post-quantum key exchange (X25519MLKEM768), then forwards requests
-// to the backend unchanged.
+// Terminates client TLS using TLS 1.3 and hybrid X25519MLKEM768 key exchange
+// when supported by the client and Go runtime, then forwards requests to a
+// configured backend.
 //
-//	Client --(hybrid ML-KEM TLS)--> PQ Shield --(plain/classical)--> Legacy server
+// Client --(TLS 1.3 / optional hybrid KEX)--> PQ Shield --> Backend
 package main
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -16,6 +17,7 @@ import (
 	"crypto/x509/pkix"
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -35,11 +37,12 @@ var dashboardHTML []byte
 
 // Config is loaded from a JSON file (see config.example.json).
 type Config struct {
-	Listen   string `json:"listen"`    // address the proxy listens on, e.g. ":8443"
-	Backend  string `json:"backend"`   // legacy server to protect, e.g. "http://127.0.0.1:5000"
-	CertFile string `json:"cert_file"` // TLS certificate (leave empty for a self-signed dev cert)
-	KeyFile  string `json:"key_file"`  // TLS private key
-	Policy   string `json:"policy"`    // "allow_classical" or "require_pq"
+	Listen               string `json:"listen"`
+	Backend              string `json:"backend"`
+	CertFile             string `json:"cert_file"`
+	KeyFile              string `json:"key_file"`
+	Policy               string `json:"policy"`
+	AllowInsecureBackend bool   `json:"allow_insecure_backend"`
 }
 
 func (c *Config) applyDefaults() {
@@ -47,7 +50,7 @@ func (c *Config) applyDefaults() {
 		c.Listen = ":8443"
 	}
 	if c.Backend == "" {
-		c.Backend = "http://127.0.0.1:5000"
+		c.Backend = "https://127.0.0.1:5000"
 	}
 	if c.Policy == "" {
 		c.Policy = "allow_classical"
@@ -56,39 +59,86 @@ func (c *Config) applyDefaults() {
 
 func (c *Config) validate() error {
 	if c.Policy != "allow_classical" && c.Policy != "require_pq" {
-		return fmt.Errorf("policy must be \"allow_classical\" or \"require_pq\", got %q", c.Policy)
+		return fmt.Errorf("policy must be %q or %q, got %q", "allow_classical", "require_pq", c.Policy)
 	}
-	if _, err := url.Parse(c.Backend); err != nil {
+
+	backend, err := url.Parse(c.Backend)
+	if err != nil {
 		return fmt.Errorf("bad backend URL: %w", err)
 	}
+	if !backend.IsAbs() || backend.Host == "" || backend.Opaque != "" {
+		return errors.New("backend must be an absolute URL with a host")
+	}
+	if backend.Scheme != "https" && backend.Scheme != "http" {
+		return errors.New("backend URL scheme must be http or https")
+	}
+	if backend.User != nil {
+		return errors.New("backend URL must not contain embedded credentials")
+	}
+	if backend.Fragment != "" {
+		return errors.New("backend URL must not contain a fragment")
+	}
+	if backend.Scheme == "http" && !c.AllowInsecureBackend {
+		return errors.New("plain HTTP backend is disabled; use HTTPS or explicitly set allow_insecure_backend to true for a trusted local network")
+	}
 	if (c.CertFile == "") != (c.KeyFile == "") {
-		return fmt.Errorf("cert_file and key_file must be set together")
+		return errors.New("cert_file and key_file must be set together")
 	}
 	return nil
 }
 
-// StatsSnapshot is a lock-free copy of the counters, safe to print or return as JSON.
+// StatsSnapshot is a consistent copy of the counters.
 type StatsSnapshot struct {
-	Started   time.Time      `json:"started"`
-	Total     int            `json:"total_requests"`
-	PQ        int            `json:"pq_protected"`
-	Classical int            `json:"classical_only"`
-	ByGroup   map[string]int `json:"by_key_exchange_group"`
+	Started          time.Time      `json:"started"`
+	Total            int            `json:"total_requests"`
+	PQ               int            `json:"pq_protected"`
+	Classical        int            `json:"classical_only"`
+	ByGroup          map[string]int `json:"by_key_exchange_group"`
+	Policy           string         `json:"policy"`
+	TLSVersion       string         `json:"tls_version"`
+	Backend          string         `json:"backend"`
+	BackendStatus    string         `json:"backend_status"`
+	BackendCheckedAt time.Time      `json:"backend_checked_at,omitempty"`
 }
 
-// Stats counts how many requests were protected by post-quantum key exchange.
+// Stats counts requests by the key-exchange group negotiated on the client
+// connection. It does not count unique users or TLS handshakes.
 type Stats struct {
 	mu   sync.Mutex
 	data StatsSnapshot
 }
 
 func newStats() *Stats {
-	return &Stats{data: StatsSnapshot{Started: time.Now().UTC(), ByGroup: map[string]int{}}}
+	return &Stats{data: StatsSnapshot{
+		Started:       time.Now().UTC(),
+		ByGroup:       map[string]int{},
+		BackendStatus: "awaiting_request",
+	}}
+}
+
+func (s *Stats) setSystemInfo(policy, backend string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.data.Policy = policy
+	s.data.TLSVersion = "TLS 1.3 minimum"
+	s.data.Backend = backend
+}
+
+func (s *Stats) recordBackendResult(available bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if available {
+		s.data.BackendStatus = "connected"
+	} else {
+		s.data.BackendStatus = "unavailable"
+	}
+	s.data.BackendCheckedAt = time.Now().UTC()
 }
 
 func (s *Stats) record(group string, pq bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
 	s.data.Total++
 	s.data.ByGroup[group]++
 	if pq {
@@ -101,15 +151,16 @@ func (s *Stats) record(group string, pq bool) {
 func (s *Stats) snapshot() StatsSnapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
 	cp := s.data
-	cp.ByGroup = map[string]int{}
-	for k, v := range s.data.ByGroup {
-		cp.ByGroup[k] = v
+	cp.ByGroup = make(map[string]int, len(s.data.ByGroup))
+	for group, count := range s.data.ByGroup {
+		cp.ByGroup[group] = count
 	}
 	return cp
 }
 
-// groupInfo returns the negotiated key-exchange group name and whether it is post-quantum.
+// groupInfo returns the negotiated key-exchange group and whether it is PQ.
 func groupInfo(r *http.Request) (string, bool) {
 	if r.TLS == nil {
 		return "none", false
@@ -118,43 +169,90 @@ func groupInfo(r *http.Request) (string, bool) {
 	return name, strings.Contains(name, "MLKEM")
 }
 
-// newHandler builds the reverse proxy plus the stats endpoint.
+func requireReadOnlyMethod(w http.ResponseWriter, r *http.Request) bool {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return false
+	}
+	return true
+}
+
+// newHandler builds the reverse proxy plus the dashboard and stats endpoints.
 func newHandler(cfg *Config, stats *Stats) (http.Handler, error) {
 	target, err := url.Parse(cfg.Backend)
 	if err != nil {
 		return nil, err
 	}
+	// Only expose the backend scheme and authority. Paths and query parameters
+	// can contain deployment-specific or sensitive values.
+	stats.setSystemInfo(cfg.Policy, target.Scheme+"://"+target.Host)
+
+	// The default TLS verification behavior is retained. In particular, do not
+	// set InsecureSkipVerify: HTTPS upstream certificates must validate.
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DialContext = (&net.Dialer{
+		Timeout:   5 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}).DialContext
+	transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	transport.TLSHandshakeTimeout = 10 * time.Second
+	transport.ResponseHeaderTimeout = 30 * time.Second
+	transport.ExpectContinueTimeout = 1 * time.Second
 
 	proxy := &httputil.ReverseProxy{
+		Transport: transport,
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(target)
 			pr.SetXForwarded()
+
 			group, pq := groupInfo(pr.In)
-			// Tell the legacy backend how the client connection was protected.
+			// Replace client-supplied values rather than trusting spoofable headers.
 			pr.Out.Header.Set("X-PQ-Shield-Group", group)
 			pr.Out.Header.Set("X-PQ-Shield-PQ", fmt.Sprint(pq))
 		},
 		ModifyResponse: func(resp *http.Response) error {
-			resp.Header.Set("X-PQ-Shield", resp.Request.Header.Get("X-PQ-Shield-Group"))
+			stats.recordBackendResult(true)
+			if resp.Request != nil {
+				resp.Header.Set("X-PQ-Shield", resp.Request.Header.Get("X-PQ-Shield-Group"))
+			}
+			resp.Header.Set("X-Content-Type-Options", "nosniff")
 			return nil
 		},
-		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			log.Printf("backend error: %v", err)
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, proxyErr error) {
+			if !errors.Is(proxyErr, context.Canceled) {
+				stats.recordBackendResult(false)
+			}
+			log.Printf("backend request failed: %v", proxyErr)
 			http.Error(w, "backend unavailable", http.StatusBadGateway)
 		},
 	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/__pqshield/stats", func(w http.ResponseWriter, r *http.Request) {
-		snap := stats.snapshot()
-		w.Header().Set("Content-Type", "application/json")
+		if !requireReadOnlyMethod(w, r) {
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+
 		enc := json.NewEncoder(w)
 		enc.SetIndent("", "  ")
-		enc.Encode(&snap)
+		if err := enc.Encode(stats.snapshot()); err != nil {
+			log.Printf("could not encode stats response: %v", err)
+		}
 	})
 	mux.HandleFunc("/__pqshield/{$}", func(w http.ResponseWriter, r *http.Request) {
+		if !requireReadOnlyMethod(w, r) {
+			return
+		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Write(dashboardHTML)
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'")
+		_, _ = w.Write(dashboardHTML)
 	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		group, pq := groupInfo(r)
@@ -165,19 +263,19 @@ func newHandler(cfg *Config, stats *Stats) (http.Handler, error) {
 	return mux, nil
 }
 
-// newTLSConfig builds the TLS settings that make this a "shield".
+// newTLSConfig builds the public-facing TLS settings.
 func newTLSConfig(cfg *Config) (*tls.Config, error) {
-	tc := &tls.Config{
-		MinVersion: tls.VersionTLS13, // hybrid key exchange needs TLS 1.3
-	}
+	tc := &tls.Config{MinVersion: tls.VersionTLS13}
 
 	switch cfg.Policy {
 	case "require_pq":
-		// Only the hybrid group is allowed: classical-only clients are rejected.
 		tc.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768}
 	default:
-		// Prefer hybrid, but let older clients fall back to classical.
-		tc.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768, tls.X25519, tls.CurveP256}
+		tc.CurvePreferences = []tls.CurveID{
+			tls.X25519MLKEM768,
+			tls.X25519,
+			tls.CurveP256,
+		}
 	}
 
 	var cert tls.Certificate
@@ -185,7 +283,7 @@ func newTLSConfig(cfg *Config) (*tls.Config, error) {
 	if cfg.CertFile != "" {
 		cert, err = tls.LoadX509KeyPair(cfg.CertFile, cfg.KeyFile)
 	} else {
-		log.Println("no cert_file/key_file set: using a SELF-SIGNED dev certificate (not for production)")
+		log.Println("WARNING: using a self-signed development certificate; do not use this certificate in production")
 		cert, err = selfSignedCert()
 	}
 	if err != nil {
@@ -200,11 +298,12 @@ func selfSignedCert() (tls.Certificate, error) {
 	if err != nil {
 		return tls.Certificate{}, err
 	}
+	now := time.Now()
 	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(time.Now().UnixNano()),
+		SerialNumber: big.NewInt(now.UnixNano()),
 		Subject:      pkix.Name{CommonName: "pq-shield-dev"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(30 * 24 * time.Hour),
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.Add(30 * 24 * time.Hour),
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		DNSNames:     []string{"localhost"},
@@ -248,7 +347,7 @@ func main() {
 	}
 	tlsCfg, err := newTLSConfig(cfg)
 	if err != nil {
-		log.Fatalf("tls error: %v", err)
+		log.Fatalf("tls config error: %v", err)
 	}
 
 	srv := &http.Server{
@@ -256,10 +355,11 @@ func main() {
 		Handler:           handler,
 		TLSConfig:         tlsCfg,
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 
 	log.Printf("PQ Shield listening on %s -> %s (policy: %s)", cfg.Listen, cfg.Backend, cfg.Policy)
 	log.Printf("dashboard at https://<host>%s/__pqshield/", cfg.Listen)
-	// Certificates are already in TLSConfig, so file arguments stay empty.
 	log.Fatal(srv.ListenAndServeTLS("", ""))
 }

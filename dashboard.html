@@ -3,99 +3,440 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>PQ Shield Dashboard</title>
+<meta name="theme-color" content="#0a100f">
+<meta name="description" content="PQ Shield Proxy security and traffic overview">
+<title>PQ Shield — Security overview</title>
 <style>
-:root{--bg:#0f1115;--card:#181b22;--text:#e8eaf0;--muted:#8b93a7;--pq:#34d399;--cl:#f59e0b;--bar:#262b36}
-@media (prefers-color-scheme:light){:root{--bg:#f4f6fa;--card:#fff;--text:#14171f;--muted:#5c6577;--pq:#059669;--cl:#d97706;--bar:#e3e7ef}}
-*{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--text);font:16px/1.5 system-ui,sans-serif;padding:24px}
-main{max-width:720px;margin:0 auto}
-h1{font-size:1.4rem;margin:0 0 4px}
-.sub{color:var(--muted);margin:0 0 20px;font-size:.9rem}
-.card{background:var(--card);border-radius:14px;padding:20px;margin-bottom:16px}
-.big{font-size:3.2rem;font-weight:700;color:var(--pq);line-height:1}
-.label{color:var(--muted);font-size:.85rem;margin-top:6px}
-.row{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
-.num{font-size:1.8rem;font-weight:600}
-.pq{color:var(--pq)}.cl{color:var(--cl)}
-.split{display:flex;height:14px;border-radius:7px;overflow:hidden;background:var(--bar);margin-top:14px}
-.split div{height:100%;transition:width .4s}
-.g{margin-top:12px}
-.g .name{display:flex;justify-content:space-between;font-size:.9rem;font-family:ui-monospace,monospace}
-.g .bar{height:8px;border-radius:4px;background:var(--bar);margin-top:4px;overflow:hidden}
-.g .fill{height:100%;transition:width .4s}
-#status{font-size:.8rem;color:var(--muted)}
+:root {
+  color-scheme: dark;
+  --page: #0a100f;
+  --sidebar: #0d1412;
+  --surface: #111a17;
+  --surface-raised: #15201c;
+  --line: #26342e;
+  --line-soft: #1c2923;
+  --text: #e8f0eb;
+  --muted: #91a198;
+  --quiet: #63736a;
+  --teal: #58d6bc;
+  --emerald: #40c98b;
+  --amber: #e5b76c;
+  --red: #ed827d;
+  --radius: 12px;
+  font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body { min-width: 320px; min-height: 100vh; margin: 0; background: var(--page); color: var(--text); }
+a { color: inherit; text-decoration: none; }
+button, a { -webkit-tap-highlight-color: transparent; }
+a:focus-visible { outline: 2px solid var(--teal); outline-offset: 4px; }
+.shell { min-height: 100vh; }
+.sidebar {
+  position: fixed; inset: 0 auto 0 0; z-index: 2; display: flex; width: 248px; flex-direction: column;
+  border-right: 1px solid var(--line-soft); background: var(--sidebar); padding: 27px 16px 18px;
+}
+.brand { display: flex; align-items: center; gap: 11px; padding: 0 9px 35px; }
+.brand-mark { display: grid; width: 34px; height: 34px; place-items: center; border: 1px solid #286354; border-radius: 10px; background: #10241e; color: var(--teal); }
+.brand-name { font-size: 14px; font-weight: 650; letter-spacing: -.02em; }
+.brand-caption { display: block; margin-top: 2px; color: var(--quiet); font-size: 10px; font-weight: 500; letter-spacing: .12em; text-transform: uppercase; }
+.nav-label { padding: 0 10px 10px; color: var(--quiet); font-size: 10px; font-weight: 650; letter-spacing: .13em; text-transform: uppercase; }
+.nav-list { display: grid; gap: 4px; }
+.nav-link { display: flex; min-height: 42px; align-items: center; gap: 11px; border: 1px solid transparent; border-radius: 8px; padding: 0 10px; color: var(--muted); font-size: 13px; transition: background-color .16s ease, border-color .16s ease, color .16s ease; }
+.nav-link:hover { background: #121d18; color: var(--text); }
+.nav-link[aria-current="location"] { border-color: #263a32; background: #14211c; color: var(--teal); }
+.nav-link svg { flex: 0 0 auto; color: currentColor; }
+.sidebar-bottom { margin-top: auto; border-top: 1px solid var(--line-soft); padding: 16px 9px 0; color: var(--quiet); font-size: 11px; }
+.sidebar-version { display: flex; justify-content: space-between; }
+.version-value { color: var(--muted); font-variant-numeric: tabular-nums; }
+.main { width: min(100% - 248px, 1440px); margin-left: 248px; padding: 0 42px 48px; }
+.topbar { display: flex; min-height: 86px; align-items: center; justify-content: space-between; gap: 20px; border-bottom: 1px solid var(--line-soft); }
+.eyebrow { margin: 0 0 4px; color: var(--quiet); font-size: 10px; font-weight: 650; letter-spacing: .14em; text-transform: uppercase; }
+h1 { margin: 0; font-size: 21px; font-weight: 610; letter-spacing: -.035em; }
+.top-meta { display: flex; align-items: center; gap: 20px; color: var(--muted); font-size: 12px; }
+.connection { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
+.status-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--quiet); }
+.connection[data-state="connected"] .status-dot { background: var(--emerald); }
+.connection[data-state="error"] .status-dot { background: var(--red); }
+.connection[data-state="loading"] .status-dot { background: var(--amber); }
+.updated { font-variant-numeric: tabular-nums; white-space: nowrap; }
+main { padding-top: 29px; }
+.section { scroll-margin-top: 20px; }
+.section-heading { display: flex; align-items: end; justify-content: space-between; gap: 16px; margin: 0 0 15px; }
+h2 { margin: 0; font-size: 14px; font-weight: 620; letter-spacing: -.01em; }
+.section-note { color: var(--quiet); font-size: 11px; }
+.overview { display: grid; grid-template-columns: minmax(260px, 1.2fr) repeat(3, minmax(130px, .8fr)); gap: 12px; }
+.card { min-width: 0; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }
+.protection-card { position: relative; display: flex; min-height: 174px; align-items: center; gap: 20px; overflow: hidden; padding: 20px 22px; }
+.protection-card::after { position: absolute; right: -49px; bottom: -83px; width: 192px; height: 192px; border: 1px solid #20352d; border-radius: 50%; content: ""; pointer-events: none; }
+.protection-card::before { position: absolute; right: -18px; bottom: -52px; width: 130px; height: 130px; border: 1px solid #20352d; border-radius: 50%; content: ""; pointer-events: none; }
+.ring-wrap { position: relative; flex: 0 0 104px; width: 104px; height: 104px; }
+.ring { width: 100%; height: 100%; transform: rotate(-90deg); }
+.ring-track, .ring-value { fill: none; stroke-width: 7; }
+.ring-track { stroke: #26352e; }
+.ring-value { stroke: var(--teal); stroke-linecap: round; transition: stroke-dasharray .3s ease; }
+.ring-label { position: absolute; inset: 0; display: grid; place-content: center; text-align: center; }
+.ring-number { font-size: 23px; font-weight: 650; letter-spacing: -.06em; font-variant-numeric: tabular-nums; }
+.ring-unit { margin-top: -1px; color: var(--quiet); font-size: 9px; letter-spacing: .09em; text-transform: uppercase; }
+.protection-copy { position: relative; z-index: 1; }
+.metric-title { color: var(--muted); font-size: 11px; }
+.protection-copy strong { display: block; margin-top: 7px; font-size: 14px; font-weight: 570; }
+.protection-copy p { max-width: 170px; margin: 6px 0 0; color: var(--quiet); font-size: 11px; line-height: 1.55; }
+.metric-card { display: flex; min-height: 174px; flex-direction: column; justify-content: space-between; padding: 18px 17px 16px; }
+.metric-top { display: flex; align-items: center; justify-content: space-between; }
+.metric-icon { display: grid; width: 30px; height: 30px; place-items: center; border: 1px solid var(--line); border-radius: 8px; color: var(--muted); }
+.metric-card[data-tone="pq"] .metric-icon { border-color: #225541; color: var(--emerald); }
+.metric-card[data-tone="classic"] .metric-icon { border-color: #55462f; color: var(--amber); }
+.metric-value { margin-top: 13px; font-size: 27px; font-weight: 620; letter-spacing: -.055em; font-variant-numeric: tabular-nums; }
+.metric-name { margin-top: 3px; color: var(--muted); font-size: 11px; }
+.metric-foot { margin-top: 11px; color: var(--quiet); font-size: 10px; }
+.panel { padding: 19px 20px; }
+.traffic-panel { margin-top: 28px; }
+.distribution { display: flex; height: 10px; overflow: hidden; border-radius: 99px; background: #202b26; }
+.distribution-segment { width: 0; transition: width .3s ease; }
+.distribution-segment.pq { background: var(--emerald); }
+.distribution-segment.classical { background: var(--amber); }
+.distribution-legend { display: flex; flex-wrap: wrap; gap: 18px; margin-top: 14px; }
+.legend-item { display: inline-flex; align-items: center; gap: 7px; color: var(--muted); font-size: 11px; }
+.legend-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--emerald); }
+.legend-dot.classical { background: var(--amber); }
+.legend-value { color: var(--text); font-variant-numeric: tabular-nums; }
+.traffic-footnote { margin: 13px 0 0; color: var(--quiet); font-size: 10px; }
+.analytics { margin-top: 29px; }
+.analytics-panel { padding: 0; }
+.analytics-head, .group-row { display: grid; grid-template-columns: minmax(180px, 1.1fr) minmax(130px, 1fr) 72px; align-items: center; gap: 18px; }
+.analytics-head { padding: 12px 20px; border-bottom: 1px solid var(--line-soft); color: var(--quiet); font-size: 10px; font-weight: 600; letter-spacing: .08em; text-transform: uppercase; }
+.analytics-head span:last-child { text-align: right; }
+.group-list { padding: 0 20px; }
+.group-row { min-height: 64px; border-bottom: 1px solid var(--line-soft); }
+.group-row:last-child { border-bottom: 0; }
+.group-name { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.group-marker { display: grid; width: 27px; height: 27px; flex: 0 0 auto; place-items: center; border: 1px solid #225541; border-radius: 7px; color: var(--emerald); }
+.group-row[data-kind="classical"] .group-marker { border-color: #55462f; color: var(--amber); }
+.group-label { min-width: 0; overflow-wrap: anywhere; font-size: 11px; font-weight: 560; }
+.group-kind { display: block; margin-top: 3px; color: var(--quiet); font-size: 9px; font-weight: 500; }
+.group-track { height: 6px; overflow: hidden; border-radius: 99px; background: #202b26; }
+.group-bar { width: 0; height: 100%; border-radius: inherit; background: var(--emerald); transition: width .3s ease; }
+.group-row[data-kind="classical"] .group-bar { background: var(--amber); }
+.group-count { text-align: right; font-size: 12px; font-variant-numeric: tabular-nums; }
+.empty-row { padding: 25px 12px; color: var(--muted); font-size: 12px; text-align: center; }
+.system { margin-top: 29px; }
+.system-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.system-card { min-height: 102px; padding: 15px 16px; }
+.system-label { color: var(--quiet); font-size: 10px; }
+.system-value { display: block; margin-top: 13px; overflow-wrap: anywhere; font-size: 12px; font-weight: 560; }
+.system-sub { display: block; margin-top: 4px; color: var(--quiet); font-size: 10px; }
+.state-text[data-state="connected"] { color: var(--emerald); }
+.state-text[data-state="unavailable"] { color: var(--red); }
+.state-text[data-state="awaiting_request"] { color: var(--muted); }
+.load-state { padding: 32px; color: var(--muted); font-size: 12px; text-align: center; }
+.load-state[hidden] { display: none; }
+.connection-message { min-height: 0; color: var(--red); font-size: 11px; }
+.connection-message:not(:empty) { margin: 12px 0 0; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; clip-path: inset(50%); }
+@media (max-width: 1120px) {
+  .main { padding-right: 28px; padding-left: 28px; }
+  .overview { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .protection-card { grid-column: 1 / -1; min-height: 142px; }
+  .system-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 760px) {
+  .sidebar { position: static; width: auto; padding: 14px 18px 0; border-right: 0; border-bottom: 1px solid var(--line-soft); }
+  .brand { padding: 0 0 13px; }
+  .nav-label, .sidebar-bottom { display: none; }
+  .nav-list { display: flex; overflow-x: auto; gap: 5px; margin: 0 -18px; padding: 0 18px 12px; scrollbar-width: none; }
+  .nav-list::-webkit-scrollbar { display: none; }
+  .nav-link { min-height: 36px; flex: 0 0 auto; gap: 7px; padding: 0 9px; font-size: 11px; }
+  .nav-link svg { width: 15px; height: 15px; }
+  .main { width: 100%; margin: 0; padding: 0 20px 36px; }
+  .topbar { min-height: 76px; }
+  main { padding-top: 22px; }
+}
+@media (max-width: 540px) {
+  .main { padding-right: 15px; padding-left: 15px; }
+  .topbar { align-items: flex-start; flex-direction: column; justify-content: center; gap: 10px; padding: 13px 0; }
+  .top-meta { width: 100%; justify-content: space-between; gap: 8px; font-size: 10px; }
+  h1 { font-size: 19px; }
+  .overview { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; }
+  .protection-card { min-height: 132px; gap: 13px; padding: 14px; }
+  .ring-wrap { flex-basis: 88px; width: 88px; height: 88px; }
+  .ring-number { font-size: 20px; }
+  .protection-copy p { font-size: 10px; }
+  .metric-card { min-height: 126px; padding: 13px; }
+  .metric-value { font-size: 23px; }
+  .metric-foot { margin-top: 7px; }
+  .panel { padding: 15px; }
+  .analytics-head, .group-row { grid-template-columns: minmax(132px, 1.2fr) minmax(55px, .7fr) 42px; gap: 10px; }
+  .analytics-head { padding: 11px 13px; font-size: 8px; }
+  .group-list { padding: 0 13px; }
+  .group-name { gap: 7px; }
+  .group-marker { width: 24px; height: 24px; }
+  .group-label { font-size: 10px; }
+  .system-grid { gap: 9px; }
+  .system-card { min-height: 94px; padding: 12px; }
+  .system-value { font-size: 11px; }
+  .section-note { font-size: 9px; text-align: right; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { scroll-behavior: auto !important; transition-duration: .01ms !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; }
+}
 </style>
 </head>
 <body>
-<main>
-  <h1>PQ Shield Dashboard</h1>
-  <p class="sub">Live view of how visitors are protected. Updates every 2 seconds.</p>
+<div class="shell">
+  <aside class="sidebar" aria-label="Dashboard sidebar">
+    <a class="brand" href="#overview" aria-label="PQ Shield dashboard overview">
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none"><path d="M12 2.8 19 5.6v5.7c0 4.6-2.9 8-7 9.9-4.1-1.9-7-5.3-7-9.9V5.6l7-2.8Z" stroke="currentColor" stroke-width="1.5"/><path d="m8.8 11.8 2.1 2.1 4.4-4.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </span>
+      <span class="brand-name">PQ Shield<span class="brand-caption">Proxy console</span></span>
+    </a>
+    <div class="nav-label">Workspace</div>
+    <nav class="nav-list" aria-label="Dashboard sections">
+      <a class="nav-link" href="#overview" aria-current="location">
+        <svg viewBox="0 0 20 20" width="17" height="17" fill="none" aria-hidden="true"><rect x="2.5" y="2.5" width="6" height="6" rx="1.2" stroke="currentColor"/><rect x="11.5" y="2.5" width="6" height="6" rx="1.2" stroke="currentColor"/><rect x="2.5" y="11.5" width="6" height="6" rx="1.2" stroke="currentColor"/><rect x="11.5" y="11.5" width="6" height="6" rx="1.2" stroke="currentColor"/></svg>Overview
+      </a>
+      <a class="nav-link" href="#traffic">
+        <svg viewBox="0 0 20 20" width="17" height="17" fill="none" aria-hidden="true"><path d="M2.5 15.5h15M4 13V9.5m4 3.5V5m4 8V7.5m4 5.5V3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>Traffic analytics
+      </a>
+      <a class="nav-link" href="#security">
+        <svg viewBox="0 0 20 20" width="17" height="17" fill="none" aria-hidden="true"><path d="M10 2.4 16 4.8v4.9c0 3.9-2.5 6.8-6 8.4-3.5-1.6-6-4.5-6-8.4V4.8l6-2.4Z" stroke="currentColor" stroke-width="1.35"/><path d="m7.4 9.9 1.7 1.7 3.6-3.7" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>Security
+      </a>
+      <a class="nav-link" href="#system">
+        <svg viewBox="0 0 20 20" width="17" height="17" fill="none" aria-hidden="true"><rect x="3" y="3" width="14" height="5.5" rx="1.2" stroke="currentColor"/><rect x="3" y="11.5" width="14" height="5.5" rx="1.2" stroke="currentColor"/><path d="M5.5 5.7h.1m-.1 8.4h.1" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M8 5.7h6m-6 8.4h6" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>System information
+      </a>
+    </nav>
+    <div class="sidebar-bottom"><div class="sidebar-version"><span>Service</span><span class="version-value">PQ Shield Proxy</span></div></div>
+  </aside>
 
-  <div class="card">
-    <div class="big" id="pct">--%</div>
-    <div class="label">of requests protected by post-quantum key exchange</div>
-    <div class="split"><div id="splitPq" style="background:var(--pq);width:0"></div><div id="splitCl" style="background:var(--cl);width:0"></div></div>
+  <div class="main">
+    <header class="topbar">
+      <div><p class="eyebrow">Security operations</p><h1>Dashboard</h1></div>
+      <div class="top-meta">
+        <span id="connection" class="connection" data-state="loading" role="status"><span class="status-dot" aria-hidden="true"></span><span id="connection-label">Connecting to proxy</span></span>
+        <span>Policy <strong id="policy-value">—</strong></span>
+        <span id="updated" class="updated">Waiting for data</span>
+      </div>
+    </header>
+
+    <main>
+      <p id="load-state" class="load-state" role="status">Loading proxy telemetry…</p>
+      <section class="section" id="overview" aria-labelledby="overview-heading">
+        <div class="section-heading"><div><p class="eyebrow">Live protection</p><h2 id="overview-heading">Security overview</h2></div><span class="section-note">Request-level distribution</span></div>
+        <div class="overview">
+          <article class="card protection-card" id="security">
+            <div class="ring-wrap" role="img" id="protection-chart" aria-label="PQ protection percentage unavailable">
+              <svg class="ring" viewBox="0 0 100 100" aria-hidden="true"><circle class="ring-track" cx="50" cy="50" r="42"/><circle class="ring-value" id="ring-value" cx="50" cy="50" r="42" stroke-dasharray="0 264"/></svg>
+              <div class="ring-label"><span class="ring-number" id="pq-percent">—</span><span class="ring-unit">PQ protected</span></div>
+            </div>
+            <div class="protection-copy"><span class="metric-title">Hybrid key exchange</span><strong id="protection-summary">Awaiting telemetry</strong><p>Share of requests protected with a post-quantum key exchange.</p></div>
+          </article>
+          <article class="card metric-card" data-tone="neutral"><div class="metric-top"><span class="metric-title">All requests</span><span class="metric-icon" aria-hidden="true"><svg viewBox="0 0 18 18" width="16" height="16" fill="none"><path d="M3 4.5h12M3 9h12M3 13.5h12" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><circle cx="5" cy="4.5" r="1" fill="currentColor"/><circle cx="10" cy="9" r="1" fill="currentColor"/></svg></span></div><div><div class="metric-value" id="total-count">—</div><div class="metric-name">Total requests</div><div class="metric-foot">Since proxy start</div></div></article>
+          <article class="card metric-card" data-tone="pq"><div class="metric-top"><span class="metric-title">Hybrid PQ</span><span class="metric-icon" aria-hidden="true"><svg viewBox="0 0 18 18" width="16" height="16" fill="none"><path d="M9 2.2 14.5 4.4v4.5c0 3.5-2.3 6.1-5.5 7.5-3.2-1.4-5.5-4-5.5-7.5V4.4L9 2.2Z" stroke="currentColor" stroke-width="1.3"/><path d="m6.8 8.9 1.5 1.5 3.1-3.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg></span></div><div><div class="metric-value" id="pq-count">—</div><div class="metric-name">PQ-protected requests</div><div class="metric-foot">X25519 + ML-KEM</div></div></article>
+          <article class="card metric-card" data-tone="classic"><div class="metric-top"><span class="metric-title">Classical</span><span class="metric-icon" aria-hidden="true"><svg viewBox="0 0 18 18" width="16" height="16" fill="none"><circle cx="9" cy="9" r="6.2" stroke="currentColor" stroke-width="1.3"/><path d="M9 5.4v3.9l2.5 1.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg></span></div><div><div class="metric-value" id="classical-count">—</div><div class="metric-name">Classical-only requests</div><div class="metric-foot">Fallback connections</div></div></article>
+        </div>
+      </section>
+
+      <section class="section traffic-panel" id="traffic" aria-labelledby="traffic-heading">
+        <div class="section-heading"><div><p class="eyebrow">Request mix</p><h2 id="traffic-heading">Traffic distribution</h2></div><span class="section-note">No synthetic or estimated data</span></div>
+        <article class="card panel">
+          <div class="distribution" role="img" id="distribution-chart" aria-label="Traffic distribution unavailable"><span class="distribution-segment pq" id="distribution-pq"></span><span class="distribution-segment classical" id="distribution-classical"></span></div>
+          <div class="distribution-legend"><span class="legend-item"><i class="legend-dot" aria-hidden="true"></i>Hybrid PQ <strong class="legend-value" id="distribution-pq-count">—</strong></span><span class="legend-item"><i class="legend-dot classical" aria-hidden="true"></i>Classical <strong class="legend-value" id="distribution-classical-count">—</strong></span></div>
+          <p class="traffic-footnote" id="traffic-footnote">Waiting for the first stats response.</p>
+        </article>
+      </section>
+
+      <section class="section analytics" aria-labelledby="analytics-heading">
+        <div class="section-heading"><div><p class="eyebrow">Negotiated groups</p><h2 id="analytics-heading">Key exchange analytics</h2></div><span class="section-note">Counts reflect HTTP requests</span></div>
+        <article class="card analytics-panel">
+          <div class="analytics-head" aria-hidden="true"><span>Key exchange group</span><span>Traffic share</span><span>Requests</span></div>
+          <div class="group-list" id="group-list" aria-live="polite"><div class="empty-row">Loading key exchange groups…</div></div>
+        </article>
+      </section>
+
+      <section class="section system" id="system" aria-labelledby="system-heading">
+        <div class="section-heading"><div><p class="eyebrow">Runtime details</p><h2 id="system-heading">System information</h2></div><span class="section-note">Configuration-safe view</span></div>
+        <div class="system-grid">
+          <article class="card system-card"><span class="system-label">Proxy uptime</span><strong class="system-value" id="uptime-value">—</strong><span class="system-sub" id="started-value">Start time unavailable</span></article>
+          <article class="card system-card"><span class="system-label">Backend connection</span><strong class="system-value state-text" id="backend-state" data-state="awaiting_request">Awaiting request</strong><span class="system-sub" id="backend-checked">No upstream request observed</span></article>
+          <article class="card system-card"><span class="system-label">Public TLS</span><strong class="system-value" id="tls-value">—</strong><span class="system-sub">Client-facing minimum version</span></article>
+          <article class="card system-card"><span class="system-label">Backend address</span><strong class="system-value" id="backend-value">—</strong><span class="system-sub" id="system-policy">Policy: —</span></article>
+        </div>
+      </section>
+      <p class="connection-message" id="error-message" role="status" aria-live="polite"></p>
+    </main>
   </div>
-
-  <div class="row">
-    <div class="card"><div class="num" id="total">0</div><div class="label">Total requests</div></div>
-    <div class="card"><div class="num pq" id="pq">0</div><div class="label">PQ protected</div></div>
-    <div class="card"><div class="num cl" id="cl">0</div><div class="label">Classical only</div></div>
-  </div>
-
-  <div class="card">
-    <strong>Key exchange groups</strong>
-    <div id="groups"><div class="label">No traffic yet. Load a page through the shield.</div></div>
-  </div>
-
-  <div id="status">Connecting...</div>
-</main>
+</div>
 <script>
-const $ = id => document.getElementById(id);
-async function refresh() {
-  try {
-    const r = await fetch('/__pqshield/stats', {cache: 'no-store'});
-    const s = await r.json();
-    const total = s.total_requests, pq = s.pq_protected, cl = s.classical_only;
-    $('total').textContent = total;
-    $('pq').textContent = pq;
-    $('cl').textContent = cl;
-    $('pct').textContent = total ? Math.round(pq * 100 / total) + '%' : '--%';
-    $('splitPq').style.width = total ? (pq * 100 / total) + '%' : '0';
-    $('splitCl').style.width = total ? (cl * 100 / total) + '%' : '0';
+(() => {
+  'use strict';
+  const $ = id => document.getElementById(id);
+  const groupNodes = new Map();
+  const numberFormat = new Intl.NumberFormat();
+  let lastGroupSignature = '';
+  let lastUpdatedAt = null;
+  let startedAt = null;
 
-    const box = $('groups');
-    box.textContent = '';
-    const entries = Object.entries(s.by_key_exchange_group || {}).sort((a, b) => b[1] - a[1]);
-    if (!entries.length) {
-      const d = document.createElement('div');
-      d.className = 'label';
-      d.textContent = 'No traffic yet. Load a page through the shield.';
-      box.appendChild(d);
+  function setText(id, value) {
+    const node = $(id);
+    if (node && node.textContent !== String(value)) node.textContent = String(value);
+  }
+
+  function setWidth(node, value) {
+    const width = `${Math.max(0, Math.min(100, value))}%`;
+    if (node.style.width !== width) node.style.width = width;
+  }
+
+  function formatDuration(milliseconds) {
+    const seconds = Math.max(0, Math.floor(milliseconds / 1000));
+    const days = Math.floor(seconds / 86400);
+    const hours = Math.floor((seconds % 86400) / 3600);
+    const minutes = Math.floor((seconds % 3600) / 60);
+    const parts = [];
+    if (days) parts.push(`${days}d`);
+    if (hours || days) parts.push(`${hours}h`);
+    parts.push(`${minutes}m`);
+    return parts.join(' ');
+  }
+
+  function formatDate(value) {
+    const date = new Date(value);
+    return Number.isNaN(date.getTime()) ? 'Unavailable' : date.toLocaleString();
+  }
+
+  function statusLabel(status) {
+    if (status === 'connected') return 'Connected';
+    if (status === 'unavailable') return 'Unavailable';
+    return 'Awaiting request';
+  }
+
+  function updateGroups(groups, total) {
+    const entries = Object.entries(groups || {}).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+    const signature = entries.map(([name]) => name).join('\u0000');
+    const list = $('group-list');
+    if (signature !== lastGroupSignature) {
+      list.replaceChildren();
+      groupNodes.clear();
+      lastGroupSignature = signature;
+      if (!entries.length) {
+        const empty = document.createElement('div');
+        empty.className = 'empty-row';
+        empty.textContent = 'No key exchange traffic recorded yet.';
+        list.appendChild(empty);
+      }
+      for (const [name] of entries) {
+        const isPQ = name.includes('MLKEM');
+        const row = document.createElement('div');
+        row.className = 'group-row';
+        row.dataset.kind = isPQ ? 'pq' : 'classical';
+        const label = document.createElement('div');
+        label.className = 'group-name';
+        const marker = document.createElement('span');
+        marker.className = 'group-marker';
+        marker.setAttribute('aria-hidden', 'true');
+        marker.textContent = isPQ ? 'P' : 'C';
+        const nameBox = document.createElement('div');
+        const title = document.createElement('div');
+        title.className = 'group-label';
+        title.textContent = name;
+        const type = document.createElement('span');
+        type.className = 'group-kind';
+        type.textContent = isPQ ? 'Hybrid post-quantum' : 'Classical';
+        title.appendChild(type);
+        nameBox.appendChild(title);
+        label.append(marker, nameBox);
+        const track = document.createElement('div');
+        track.className = 'group-track';
+        track.setAttribute('aria-hidden', 'true');
+        const bar = document.createElement('div');
+        bar.className = 'group-bar';
+        track.appendChild(bar);
+        const count = document.createElement('span');
+        count.className = 'group-count';
+        row.append(label, track, count);
+        list.appendChild(row);
+        groupNodes.set(name, {row, bar, count});
+      }
     }
     for (const [name, count] of entries) {
-      const isPq = name.includes('MLKEM');
-      const g = document.createElement('div'); g.className = 'g';
-      const n = document.createElement('div'); n.className = 'name';
-      const a = document.createElement('span'); a.textContent = name + (isPq ? '  (post-quantum)' : '  (classical)');
-      const b = document.createElement('span'); b.textContent = count;
-      n.append(a, b);
-      const bar = document.createElement('div'); bar.className = 'bar';
-      const f = document.createElement('div'); f.className = 'fill';
-      f.style.width = (count * 100 / total) + '%';
-      f.style.background = isPq ? 'var(--pq)' : 'var(--cl)';
-      bar.appendChild(f);
-      g.append(n, bar);
-      box.appendChild(g);
+      const nodes = groupNodes.get(name);
+      if (!nodes) continue;
+      const safeCount = Number.isFinite(count) ? count : 0;
+      const formatted = numberFormat.format(safeCount);
+      if (nodes.count.textContent !== formatted) nodes.count.textContent = formatted;
+      setWidth(nodes.bar, total ? safeCount * 100 / total : 0);
     }
-    $('status').textContent = 'Running since ' + new Date(s.started).toLocaleString() + ' | last update ' + new Date().toLocaleTimeString();
-  } catch (e) {
-    $('status').textContent = 'Cannot reach the shield: ' + e.message;
   }
-}
-refresh();
-setInterval(refresh, 2000);
+
+  function render(snapshot) {
+    const total = Number(snapshot.total_requests) || 0;
+    const pq = Number(snapshot.pq_protected) || 0;
+    const classical = Number(snapshot.classical_only) || 0;
+    const pct = total ? Math.round(pq * 100 / total) : 0;
+    const circumference = 2 * Math.PI * 42;
+    const ring = $('ring-value');
+    const ringDash = `${circumference * pct / 100} ${circumference}`;
+    if (ring.getAttribute('stroke-dasharray') !== ringDash) ring.setAttribute('stroke-dasharray', ringDash);
+    setText('pq-percent', total ? `${pct}%` : '—');
+    setText('protection-summary', total ? `${numberFormat.format(pq)} of ${numberFormat.format(total)} requests` : 'No traffic recorded');
+    $('protection-chart').setAttribute('aria-label', total ? `${pct}% of requests used hybrid post-quantum key exchange` : 'No requests recorded');
+    setText('total-count', numberFormat.format(total));
+    setText('pq-count', numberFormat.format(pq));
+    setText('classical-count', numberFormat.format(classical));
+    setText('distribution-pq-count', numberFormat.format(pq));
+    setText('distribution-classical-count', numberFormat.format(classical));
+    setWidth($('distribution-pq'), total ? pq * 100 / total : 0);
+    setWidth($('distribution-classical'), total ? classical * 100 / total : 0);
+    $('distribution-chart').setAttribute('aria-label', total ? `Traffic mix: ${pct}% hybrid post-quantum and ${100 - pct}% classical` : 'No requests recorded');
+    setText('traffic-footnote', total ? 'Distribution is calculated from observed HTTP requests since proxy start.' : 'No requests have passed through the proxy yet.');
+    setText('policy-value', snapshot.policy || 'Unknown');
+    setText('system-policy', `Policy: ${snapshot.policy || 'Unknown'}`);
+    setText('tls-value', snapshot.tls_version || 'Unknown');
+    setText('backend-value', snapshot.backend || 'Not available');
+    const backendState = snapshot.backend_status || 'awaiting_request';
+    $('backend-state').dataset.state = backendState;
+    setText('backend-state', statusLabel(backendState));
+    setText('backend-checked', snapshot.backend_checked_at ? `Last upstream response ${formatDate(snapshot.backend_checked_at)}` : 'No upstream request observed');
+    startedAt = new Date(snapshot.started);
+    setText('started-value', `Started ${formatDate(snapshot.started)}`);
+    setText('uptime-value', Number.isNaN(startedAt.getTime()) ? 'Unavailable' : formatDuration(Date.now() - startedAt.getTime()));
+    updateGroups(snapshot.by_key_exchange_group, total);
+    $('load-state').hidden = true;
+    lastUpdatedAt = new Date();
+    setText('updated', `Updated ${lastUpdatedAt.toLocaleTimeString()}`);
+    $('connection').dataset.state = 'connected';
+    setText('connection-label', 'Proxy connected');
+    setText('error-message', '');
+  }
+
+  async function poll() {
+    try {
+      const response = await fetch('/__pqshield/stats', {cache: 'no-store', headers: {Accept: 'application/json'}});
+      if (!response.ok) throw new Error(`Stats endpoint returned ${response.status}`);
+      const snapshot = await response.json();
+      if (!snapshot || typeof snapshot !== 'object' || !Number.isFinite(Number(snapshot.total_requests))) {
+        throw new Error('Stats response has an unexpected format');
+      }
+      render(snapshot);
+    } catch (error) {
+      $('connection').dataset.state = 'error';
+      setText('connection-label', 'Stats unavailable');
+      setText('error-message', lastUpdatedAt ? `Unable to refresh telemetry. Showing the last successful update from ${lastUpdatedAt.toLocaleTimeString()}.` : 'Unable to reach proxy stats. Retrying automatically.');
+      if (!lastUpdatedAt) {
+        $('load-state').hidden = false;
+        setText('load-state', 'Unable to load proxy telemetry. Retrying automatically…');
+      }
+    }
+    window.setTimeout(poll, 2000);
+  }
+
+  window.setInterval(() => {
+    if (startedAt && !Number.isNaN(startedAt.getTime())) setText('uptime-value', formatDuration(Date.now() - startedAt.getTime()));
+  }, 60000);
+  poll();
+})();
 </script>
 </body>
 </html>
