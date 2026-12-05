@@ -35,7 +35,10 @@ Style rules:
 | `main.go` | All logic: config, TLS setup, reverse proxy, stats, endpoints, `main()` (about 365 lines) |
 | `main_test.go` | Tests, using `httptest` with a real TLS shield and a fake backend (about 218 lines) |
 | `dashboard.html` | Live dashboard, embedded into the binary with `//go:embed` |
-| `config.example.json` | Dev config. It deliberately enables a plain-HTTP loopback backend |
+| `config.example.json` | Backward-compatible local development config |
+| `config.development.example.json` | Local development config |
+| `config.production.example.json` | Production-oriented HTTPS config template |
+| `Dockerfile`, `docker-compose.yml` | Minimal container image and local demo stack |
 | `go.mod` | `module pq-shield-proxy`, `go 1.25` |
 | `README.md` | User-facing docs |
 | `SECURITY.md` | Security model and deployment checklist |
@@ -50,7 +53,12 @@ Style rules:
   "cert_file": "",
   "key_file": "",
   "policy": "allow_classical",
-  "allow_insecure_backend": true
+  "allow_insecure_backend": true,
+  "backend_ca_file": "",
+  "health_check_path": "/",
+  "health_check_method": "HEAD",
+  "health_check_timeout": "3s",
+  "backend_response_header_timeout": "30s"
 }
 ```
 
@@ -84,8 +92,13 @@ To test `require_pq`, copy the example config to a new file, change `policy`, an
 | `cert_file`, `key_file` | Listener certificate and key. Set both or neither. Neither gives a self-signed dev certificate (30 days, `localhost`, `127.0.0.1`, `::1`) | empty |
 | `policy` | `allow_classical` or `require_pq` | `allow_classical` |
 | `allow_insecure_backend` | Must be `true` to allow an `http://` backend | `false` |
+| `backend_ca_file` | Optional PEM CA bundle appended to system roots for HTTPS backends | empty |
+| `health_check_path` | Backend path probed by `/readyz`, with no query or fragment | `/` |
+| `health_check_method` | `GET` or `HEAD` used by `/readyz` | `HEAD` |
+| `health_check_timeout` | Active readiness probe timeout, maximum 30 seconds | `3s` |
+| `backend_response_header_timeout` | Maximum wait for upstream response headers, maximum 5 minutes | `30s` |
 
-`Config.validate` rejects: an unknown policy, a relative or hostless backend URL, a scheme other than http or https, embedded credentials, a URL fragment, `http://` without the opt-in flag, and only one of cert or key. Every new field needs validation and a case in `TestConfigValidation`.
+`Config.validate` rejects: an unknown policy, a relative or hostless backend URL, a scheme other than http or https, embedded credentials, a URL fragment, `http://` without the opt-in flag, only one of cert or key, unsafe probe paths/methods, and invalid timeouts. Environment variables prefixed with `PQSHIELD_` override corresponding JSON fields; see README for the full list.
 
 ## 6. Security invariants (do not change without explicit approval)
 
@@ -103,7 +116,7 @@ Each of these is deliberate and, where noted, covered by a test. If a task requi
 7. Backend failures return a generic `502 backend unavailable`. Details go to the log only. `context.Canceled` is not counted as a backend failure.
 
 **Endpoints**
-8. `/__pqshield/stats` and `/__pqshield/` accept GET and HEAD only (405 with `Allow: GET, HEAD` otherwise). Tested.
+8. Dashboard, stats, liveness and readiness endpoints accept GET and HEAD only (405 with `Allow: GET, HEAD` otherwise). Tested.
 9. Dashboard and stats requests do not count as proxied traffic. Tested.
 10. The dashboard response carries a restrictive `Content-Security-Policy` (`default-src 'none'`, `connect-src 'self'`, `frame-ancestors 'none'`; inline script and style are allowed because the dashboard is one embedded file), plus `Cache-Control: no-store` and `Referrer-Policy: no-referrer`. Do not loosen it. Tested for presence.
 11. The dashboard route uses the exact-match pattern `/__pqshield/{$}`. Do not "simplify" it, or it will swallow every path under `/__pqshield/`.
@@ -116,6 +129,7 @@ Each of these is deliberate and, where noted, covered by a test. If a task requi
 
 **Hardening**
 15. Keep `ReadHeaderTimeout`, `IdleTimeout`, `MaxHeaderBytes`, and the backend transport timeouts (dial, TLS handshake, response header).
+16. `/healthz` is process liveness; `/readyz` actively probes the configured backend path and returns generic status only. The configured path/method must be safe for repeated requests.
 
 ## 7. Code and test rules
 
@@ -147,7 +161,7 @@ If a secret was ever committed, tell the owner immediately. Deleting it in a lat
 
 Status as of the last review of the repo. Check the code before assuming something is still missing.
 
-**Done:** hybrid ML-KEM TLS listener, two policy modes, reverse proxy, per-request key-exchange logging, JSON stats, live dashboard, config validation, automated tests, README, SECURITY.md, `.gitignore`.
+**Done:** hybrid ML-KEM TLS listener, two policy modes, reverse proxy, per-request key-exchange logging, JSON stats, live dashboard, config validation, backend readiness/liveness checks, environment configuration, Docker templates, automated tests, README, SECURITY.md, `.gitignore`.
 
 **To do, in the owner's order of interest:**
 

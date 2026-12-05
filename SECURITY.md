@@ -20,6 +20,14 @@ implementation.
 - Configured listener certificates must have a matching private key, be within
   their validity period, permit digital signatures when KeyUsage is constrained,
   and permit server authentication when ExtendedKeyUsage is constrained.
+- `backend_ca_file`, when configured, adds PEM trust roots to the system CA
+  pool. HTTPS hostname and certificate verification remain enabled.
+- `/healthz` is a process liveness check. `/readyz` actively sends the configured
+  GET or HEAD request to the backend, with a bounded timeout, and returns only
+  generic readiness status. The readiness route is not a passive check.
+- Structured logs include request method, remote address, negotiated group and
+  PQ flag, but do not include request paths, query strings, bodies or backend
+  URLs with paths and queries.
 
 Hybrid key exchange does not itself provide post-quantum authentication.
 Certificate signature algorithms are a separate security property.
@@ -29,6 +37,9 @@ Certificate signature algorithms are a separate security property.
 - Use a valid public certificate and private key.
 - Use HTTPS for the backend unless it is on a trusted local network.
 - Restrict access to `/__pqshield/` and `/__pqshield/stats`.
+- Restrict `/healthz` and `/readyz` too when probe status should be private.
+- Configure `health_check_path` to a safe endpoint. A readiness call creates a
+  backend request, and the default `HEAD /` may not be supported by every app.
 - These operational endpoints have no built-in authentication; enforce network
   access controls if the listener is reachable by untrusted clients.
 - Request bodies and full request duration are not capped, so deployments

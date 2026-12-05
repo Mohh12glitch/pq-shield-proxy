@@ -1,0 +1,13 @@
+{
+  "listen": ":8443",
+  "backend": "https://backend.example.internal",
+  "cert_file": "/run/secrets/pqshield.crt",
+  "key_file": "/run/secrets/pqshield.key",
+  "policy": "require_pq",
+  "allow_insecure_backend": false,
+  "backend_ca_file": "",
+  "health_check_path": "/healthz",
+  "health_check_method": "HEAD",
+  "health_check_timeout": "3s",
+  "backend_response_header_timeout": "30s"
+}

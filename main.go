@@ -20,7 +20,8 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"log"
+	"io"
+	"log/slog"
 	"math/big"
 	"net"
 	"net/http"
@@ -28,6 +29,8 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -39,12 +42,17 @@ var dashboardHTML []byte
 
 // Config is loaded from a JSON file (see config.example.json).
 type Config struct {
-	Listen               string `json:"listen"`
-	Backend              string `json:"backend"`
-	CertFile             string `json:"cert_file"`
-	KeyFile              string `json:"key_file"`
-	Policy               string `json:"policy"`
-	AllowInsecureBackend bool   `json:"allow_insecure_backend"`
+	Listen                       string `json:"listen"`
+	Backend                      string `json:"backend"`
+	CertFile                     string `json:"cert_file"`
+	KeyFile                      string `json:"key_file"`
+	Policy                       string `json:"policy"`
+	AllowInsecureBackend         bool   `json:"allow_insecure_backend"`
+	BackendCAFile                string `json:"backend_ca_file"`
+	HealthCheckPath              string `json:"health_check_path"`
+	HealthCheckMethod            string `json:"health_check_method"`
+	HealthCheckTimeout           string `json:"health_check_timeout"`
+	BackendResponseHeaderTimeout string `json:"backend_response_header_timeout"`
 }
 
 func (c *Config) applyDefaults() {
@@ -57,11 +65,23 @@ func (c *Config) applyDefaults() {
 	if c.Policy == "" {
 		c.Policy = "allow_classical"
 	}
+	if c.HealthCheckPath == "" {
+		c.HealthCheckPath = "/"
+	}
+	if c.HealthCheckMethod == "" {
+		c.HealthCheckMethod = http.MethodHead
+	}
+	if c.HealthCheckTimeout == "" {
+		c.HealthCheckTimeout = "3s"
+	}
+	if c.BackendResponseHeaderTimeout == "" {
+		c.BackendResponseHeaderTimeout = "30s"
+	}
 }
 
 func (c *Config) validate() error {
 	if c.Policy != "allow_classical" && c.Policy != "require_pq" {
-		return fmt.Errorf("policy must be %q or %q, got %q", "allow_classical", "require_pq", c.Policy)
+		return fmt.Errorf("policy must be %q or %q", "allow_classical", "require_pq")
 	}
 
 	backend, err := url.Parse(c.Backend)
@@ -87,6 +107,57 @@ func (c *Config) validate() error {
 	}
 	if (c.CertFile == "") != (c.KeyFile == "") {
 		return errors.New("cert_file and key_file must be set together")
+	}
+	if c.HealthCheckMethod != http.MethodHead && c.HealthCheckMethod != http.MethodGet {
+		return errors.New("health_check_method must be GET or HEAD")
+	}
+	probePath, err := url.ParseRequestURI(c.HealthCheckPath)
+	if err != nil || !strings.HasPrefix(c.HealthCheckPath, "/") || strings.HasPrefix(c.HealthCheckPath, "//") || strings.ContainsAny(c.HealthCheckPath, "?#") || probePath.IsAbs() || probePath.Host != "" || probePath.RawQuery != "" || probePath.Fragment != "" {
+		return errors.New("health_check_path must be an absolute path without a query or fragment")
+	}
+	if _, err := boundedDuration("health_check_timeout", c.HealthCheckTimeout, 30*time.Second); err != nil {
+		return err
+	}
+	if _, err := boundedDuration("backend_response_header_timeout", c.BackendResponseHeaderTimeout, 5*time.Minute); err != nil {
+		return err
+	}
+	return nil
+}
+
+func boundedDuration(name, value string, maximum time.Duration) (time.Duration, error) {
+	d, err := time.ParseDuration(value)
+	if err != nil || d <= 0 || d > maximum {
+		return 0, fmt.Errorf("%s must be a duration greater than 0 and at most %s", name, maximum)
+	}
+	return d, nil
+}
+
+func applyEnvironment(cfg *Config) error {
+	for _, setting := range []struct {
+		name string
+		set  func(string)
+	}{
+		{"PQSHIELD_LISTEN", func(v string) { cfg.Listen = v }},
+		{"PQSHIELD_BACKEND", func(v string) { cfg.Backend = v }},
+		{"PQSHIELD_CERT_FILE", func(v string) { cfg.CertFile = v }},
+		{"PQSHIELD_KEY_FILE", func(v string) { cfg.KeyFile = v }},
+		{"PQSHIELD_POLICY", func(v string) { cfg.Policy = v }},
+		{"PQSHIELD_BACKEND_CA_FILE", func(v string) { cfg.BackendCAFile = v }},
+		{"PQSHIELD_HEALTH_CHECK_PATH", func(v string) { cfg.HealthCheckPath = v }},
+		{"PQSHIELD_HEALTH_CHECK_METHOD", func(v string) { cfg.HealthCheckMethod = strings.ToUpper(v) }},
+		{"PQSHIELD_HEALTH_CHECK_TIMEOUT", func(v string) { cfg.HealthCheckTimeout = v }},
+		{"PQSHIELD_BACKEND_RESPONSE_HEADER_TIMEOUT", func(v string) { cfg.BackendResponseHeaderTimeout = v }},
+	} {
+		if value := os.Getenv(setting.name); value != "" {
+			setting.set(value)
+		}
+	}
+	if value := os.Getenv("PQSHIELD_ALLOW_INSECURE_BACKEND"); value != "" {
+		allow, err := strconv.ParseBool(value)
+		if err != nil {
+			return errors.New("PQSHIELD_ALLOW_INSECURE_BACKEND must be true or false")
+		}
+		cfg.AllowInsecureBackend = allow
 	}
 	return nil
 }
@@ -180,6 +251,54 @@ func safeBackendAddress(target *url.URL) string {
 	return target.Scheme + "://" + target.Host
 }
 
+func newBackendTransport(cfg *Config) (*http.Transport, error) {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DialContext = (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+	transport.TLSHandshakeTimeout = 10 * time.Second
+	responseHeaderTimeout, err := boundedDuration("backend_response_header_timeout", cfg.BackendResponseHeaderTimeout, 5*time.Minute)
+	if err != nil {
+		return nil, err
+	}
+	transport.ResponseHeaderTimeout = responseHeaderTimeout
+	transport.ExpectContinueTimeout = time.Second
+	transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	if cfg.BackendCAFile != "" {
+		pemData, err := os.ReadFile(cfg.BackendCAFile)
+		if err != nil {
+			return nil, errors.New("could not read backend CA file")
+		}
+		roots, err := x509.SystemCertPool()
+		if err != nil || roots == nil {
+			roots = x509.NewCertPool()
+		}
+		if !roots.AppendCertsFromPEM(pemData) {
+			return nil, errors.New("backend CA file contains no valid certificates")
+		}
+		transport.TLSClientConfig.RootCAs = roots
+	}
+	return transport, nil
+}
+
+func backendProbe(ctx context.Context, transport *http.Transport, target *url.URL, cfg *Config) bool {
+	probeTarget := *target
+	basePath := strings.TrimSuffix(target.Path, "/")
+	probePath := path.Clean("/" + strings.TrimPrefix(cfg.HealthCheckPath, "/"))
+	probeTarget.Path = path.Join(basePath, probePath)
+	probeTarget.RawPath = ""
+	probeTarget.RawQuery = ""
+	req, err := http.NewRequestWithContext(ctx, cfg.HealthCheckMethod, probeTarget.String(), nil)
+	if err != nil {
+		return false
+	}
+	resp, err := transport.RoundTrip(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 32<<10))
+	return resp.StatusCode >= 200 && resp.StatusCode < 300
+}
+
 func requireReadOnlyMethod(w http.ResponseWriter, r *http.Request) bool {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		w.Header().Set("Allow", "GET, HEAD")
@@ -191,6 +310,10 @@ func requireReadOnlyMethod(w http.ResponseWriter, r *http.Request) bool {
 
 // newHandler builds the reverse proxy plus the dashboard and stats endpoints.
 func newHandler(cfg *Config, stats *Stats) (http.Handler, error) {
+	cfg.applyDefaults()
+	if err := cfg.validate(); err != nil {
+		return nil, err
+	}
 	target, err := url.Parse(cfg.Backend)
 	if err != nil {
 		return nil, err
@@ -201,15 +324,14 @@ func newHandler(cfg *Config, stats *Stats) (http.Handler, error) {
 
 	// The default TLS verification behavior is retained. In particular, do not
 	// set InsecureSkipVerify: HTTPS upstream certificates must validate.
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.DialContext = (&net.Dialer{
-		Timeout:   5 * time.Second,
-		KeepAlive: 30 * time.Second,
-	}).DialContext
-	transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
-	transport.TLSHandshakeTimeout = 10 * time.Second
-	transport.ResponseHeaderTimeout = 30 * time.Second
-	transport.ExpectContinueTimeout = 1 * time.Second
+	transport, err := newBackendTransport(cfg)
+	if err != nil {
+		return nil, err
+	}
+	probeTimeout, err := boundedDuration("health_check_timeout", cfg.HealthCheckTimeout, 30*time.Second)
+	if err != nil {
+		return nil, err
+	}
 
 	proxy := &httputil.ReverseProxy{
 		Transport: transport,
@@ -244,7 +366,7 @@ func newHandler(cfg *Config, stats *Stats) (http.Handler, error) {
 			}
 			// Transport errors can include the complete upstream URL, including
 			// paths and query values. Log only the error type.
-			log.Printf("backend request failed (%T)", proxyErr)
+			slog.Error("backend request failed", "error_type", fmt.Sprintf("%T", proxyErr))
 			http.Error(w, "backend unavailable", http.StatusBadGateway)
 		},
 	}
@@ -261,8 +383,32 @@ func newHandler(cfg *Config, stats *Stats) (http.Handler, error) {
 		enc := json.NewEncoder(w)
 		enc.SetIndent("", "  ")
 		if err := enc.Encode(stats.snapshot()); err != nil {
-			log.Printf("could not encode stats response: %v", err)
+			slog.Error("could not encode stats response", "error_type", fmt.Sprintf("%T", err))
 		}
+	})
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		if !requireReadOnlyMethod(w, r) {
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
+		if !requireReadOnlyMethod(w, r) {
+			return
+		}
+		probeCtx, cancel := context.WithTimeout(r.Context(), probeTimeout)
+		defer cancel()
+		ready := backendProbe(probeCtx, transport, target, cfg)
+		stats.recordBackendResult(ready)
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		if !ready {
+			http.Error(w, "not ready", http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("/__pqshield/{$}", func(w http.ResponseWriter, r *http.Request) {
 		if !requireReadOnlyMethod(w, r) {
@@ -278,7 +424,7 @@ func newHandler(cfg *Config, stats *Stats) (http.Handler, error) {
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		group, pq := groupInfo(r)
 		stats.record(group, pq)
-		log.Printf("%s %s kex=%s pq=%v", r.RemoteAddr, r.Method, group, pq)
+		slog.Info("proxied request", "remote_addr", r.RemoteAddr, "method", r.Method, "key_exchange", group, "pq", pq)
 		proxy.ServeHTTP(w, r)
 	})
 	return mux, nil
@@ -304,7 +450,7 @@ func newTLSConfig(cfg *Config) (*tls.Config, error) {
 	if cfg.CertFile != "" {
 		cert, err = tls.LoadX509KeyPair(cfg.CertFile, cfg.KeyFile)
 	} else {
-		log.Println("WARNING: using a self-signed development certificate; do not use this certificate in production")
+		slog.Warn("using a self-signed development certificate; configure a trusted certificate for production")
 		cert, err = selfSignedCert()
 	}
 	if err != nil {
@@ -399,43 +545,51 @@ func selfSignedCert() (tls.Certificate, error) {
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, nil
 }
 
-func loadConfig(path string) (*Config, error) {
+func loadConfig(configPath string) (*Config, error) {
 	cfg := &Config{}
-	if path != "" {
-		data, err := os.ReadFile(path)
+	if configPath != "" {
+		data, err := os.ReadFile(configPath)
 		if err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal(data, cfg); err != nil {
-			return nil, fmt.Errorf("parsing %s: %w", path, err)
+			return nil, fmt.Errorf("parsing config file: %w", err)
 		}
+	}
+	if err := applyEnvironment(cfg); err != nil {
+		return nil, err
 	}
 	cfg.applyDefaults()
 	return cfg, cfg.validate()
 }
 
 func main() {
+	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
 	configPath := flag.String("config", "", "path to JSON config file (optional)")
 	flag.Parse()
 
 	cfg, err := loadConfig(*configPath)
 	if err != nil {
-		log.Fatalf("config error: %v", err)
+		slog.Error("configuration error", "error", err)
+		os.Exit(1)
 	}
 
 	stats := newStats()
 	handler, err := newHandler(cfg, stats)
 	if err != nil {
-		log.Fatalf("handler error: %v", err)
+		slog.Error("handler initialization failed", "error", err)
+		os.Exit(1)
 	}
 	tlsCfg, err := newTLSConfig(cfg)
 	if err != nil {
-		log.Fatalf("tls config error: %v", err)
+		slog.Error("TLS configuration failed", "error", err)
+		os.Exit(1)
 	}
 
 	srv := &http.Server{
 		Addr:              cfg.Listen,
 		Handler:           handler,
+		ErrorLog:          slog.NewLogLogger(slog.Default().Handler(), slog.LevelError),
 		TLSConfig:         tlsCfg,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       60 * time.Second,
@@ -443,13 +597,14 @@ func main() {
 	}
 
 	target, _ := url.Parse(cfg.Backend) // loadConfig validated this URL.
-	log.Printf("PQ Shield listening on %s -> %s (policy: %s)", cfg.Listen, safeBackendAddress(target), cfg.Policy)
-	log.Printf("dashboard at https://<host>%s/__pqshield/", cfg.Listen)
+	slog.Info("PQ Shield listening", "listen", cfg.Listen, "backend", safeBackendAddress(target), "policy", cfg.Policy)
+	slog.Info("dashboard available", "path", "/__pqshield/")
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := serveUntilShutdown(ctx, srv, func() error {
 		return srv.ListenAndServeTLS("", "")
 	}); err != nil {
-		log.Fatalf("server error: %v", err)
+		slog.Error("server stopped with error", "error", err)
+		os.Exit(1)
 	}
 }

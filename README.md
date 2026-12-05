@@ -1,63 +1,173 @@
 # PQ Shield Proxy
 
-PQ Shield is a reverse proxy that terminates client TLS 1.3 and prefers the
-hybrid `X25519MLKEM768` key-exchange group when supported by both sides.
+PQ Shield is a lightweight Go reverse proxy for legacy web applications. It
+terminates client TLS 1.3 and prefers hybrid `X25519MLKEM768` key exchange when
+the client and Go runtime support it, then forwards HTTP requests to an
+unchanged backend.
 
-## Important security boundary
+## Security model
 
-There are two independent connections:
+There are two separate connections:
 
-- Client → PQ Shield: TLS 1.3. The `policy` setting controls whether classical
-  key-exchange fallback is permitted.
-- PQ Shield → backend: determined by the `backend` URL. Use `https://` to
-  encrypt this connection. HTTPS certificate verification remains enabled.
+- Client to PQ Shield: TLS 1.3. `policy` controls whether classical key
+  exchange fallback is allowed.
+- PQ Shield to backend: HTTP or HTTPS as selected by `backend`. HTTPS
+  certificate and hostname verification are enabled. An optional private CA
+  bundle can be configured with `backend_ca_file`.
 
-Hybrid key exchange is not the same as post-quantum certificate authentication.
-The certificate and signature algorithms are separate parts of the TLS design.
+Hybrid key exchange does not make the server certificate or its signature
+post-quantum. Certificates and signatures remain classical. HTTP backends are
+disabled unless explicitly opted into, for example for a trusted local network.
 
 ## Requirements
 
-- Go 1.25 or newer
-- A certificate and private key for production use
+- Go 1.25 or newer for local builds.
+- A TLS certificate and private key for a production listener.
+- Docker Compose for the included local deployment example (optional).
 
-## Run
+## Local development
+
+Start a local backend in one terminal:
+
+```sh
+python3 -m http.server 5000
+```
+
+In another terminal, run the proxy using the development configuration (it
+explicitly opts into HTTP to loopback):
+
+```sh
+go run . -config config.development.example.json
+```
+
+The proxy listens at `https://localhost:8443`. The development listener uses a
+temporary self-signed certificate, so `curl` needs `-k`:
+
+```sh
+curl -k --curves X25519MLKEM768 https://localhost:8443/
+curl -k https://localhost:8443/__pqshield/
+curl -k https://localhost:8443/__pqshield/stats
+```
+
+`allow_classical` prefers hybrid key exchange but permits compatible classical
+fallback. Set `policy` to `require_pq` to reject a TLS client that cannot
+negotiate the hybrid group.
+
+## Build and run
 
 ```sh
 go test ./...
 go build -o pq-shield .
-./pq-shield -config config.example.json
+./pq-shield -config config.production.example.json
 ```
 
-The included example is for local development and explicitly enables a plain
-HTTP backend on loopback. Do not copy that setting into a production deployment.
+`-config` is optional. Without it, environment variables and built-in defaults
+are used. Environment variables override JSON values. Supported names are:
 
-## Configuration
-
-| Field | Meaning |
+| Variable | Config field |
 |---|---|
-| `listen` | Address for the public TLS listener; default `:8443` |
-| `backend` | Absolute `http://` or `https://` backend URL |
-| `cert_file` | Public listener certificate |
-| `key_file` | Public listener private key |
-| `policy` | `allow_classical` or `require_pq` |
-| `allow_insecure_backend` | Must be `true` to permit plain HTTP upstreams |
+| `PQSHIELD_LISTEN` | `listen` |
+| `PQSHIELD_BACKEND` | `backend` |
+| `PQSHIELD_CERT_FILE` | `cert_file` |
+| `PQSHIELD_KEY_FILE` | `key_file` |
+| `PQSHIELD_POLICY` | `policy` |
+| `PQSHIELD_ALLOW_INSECURE_BACKEND` | `allow_insecure_backend` |
+| `PQSHIELD_BACKEND_CA_FILE` | `backend_ca_file` |
+| `PQSHIELD_HEALTH_CHECK_PATH` | `health_check_path` |
+| `PQSHIELD_HEALTH_CHECK_METHOD` | `health_check_method` |
+| `PQSHIELD_HEALTH_CHECK_TIMEOUT` | `health_check_timeout` |
+| `PQSHIELD_BACKEND_RESPONSE_HEADER_TIMEOUT` | `backend_response_header_timeout` |
 
-Plain HTTP upstreams are rejected unless `allow_insecure_backend` is explicitly
-set to `true`. Use this only when the backend is on a trusted local network.
-For HTTPS upstreams, normal certificate and hostname verification is enforced;
-there is no insecure verification bypass.
+Boolean values use `true` or `false`. The readiness probe accepts only GET or
+HEAD and an absolute path without a query string or fragment. Its default is
+`HEAD /` with a 3 second timeout. Choose a probe endpoint that is safe for the
+selected method. Every readiness check sends a real request to the backend.
 
-For production, configure a trusted certificate for the public listener and
-use an HTTPS backend. The stats and dashboard endpoints are operational
-endpoints on the same listener; restrict access to them with network controls
-or place the proxy behind an appropriate access-control layer.
+## TLS certificates and backend setup
 
-## Endpoints
+Set `cert_file` and `key_file` together for the public listener. PQ Shield
+checks the certificate validity period and server-auth usage at startup. Keep
+the private key readable only by the service account. If either field is
+omitted, the proxy creates a temporary self-signed development certificate;
+that is unsuitable for a public production service.
 
-- `https://<host>:8443/__pqshield/` — dashboard
-- `https://<host>:8443/__pqshield/stats` — JSON counters
+For a backend with a publicly trusted certificate, use its `https://` URL. For
+a private CA, put the CA certificate in a PEM file and set `backend_ca_file`.
+The configured CA supplements the system trust pool. The proxy still verifies
+the hostname and certificate chain. Never use `allow_insecure_backend` to
+ignore HTTPS certificate errors; that option only permits a plain HTTP URL.
 
-The proxy adds `X-PQ-Shield` to backend responses and sends
-`X-PQ-Shield-Group` and `X-PQ-Shield-PQ` to the backend.
+The production example uses `require_pq`, HTTPS to the backend and mounted
+listener certificate paths. Replace the example backend name and provide the
+certificate files using your deployment's secret mechanism before starting.
 
-The counters count HTTP requests, not unique visitors or TLS handshakes.
+## Docker deployment
+
+The local Compose example starts an Nginx backend and the proxy:
+
+```sh
+docker compose up --build
+```
+
+Then open `https://localhost:8443` (the development certificate requires
+trust-on-first-use or `curl -k`). The dashboard is at
+`https://localhost:8443/__pqshield/`.
+
+The Compose file is a development example: it permits HTTP only on the private
+Compose network, uses a self-signed listener certificate, and does not provide
+production access controls. For a deployment, build the included `Dockerfile`,
+mount a production JSON config at `/etc/pqshield/config.json`, mount listener
+certificate/key and any backend CA read-only, then set `backend` to a hostname
+reachable from the container. Inside a container, `127.0.0.1` refers to that
+container itself. Add network policy, TLS certificate rotation, secrets
+management, and access restrictions for the dashboard and operational routes
+at the deployment layer.
+
+The image uses a minimal scratch runtime and runs as UID 65532. It includes
+system CA certificates for verified HTTPS upstreams.
+
+## Dashboard and operational endpoints
+
+- `/__pqshield/` — dashboard, refreshed every two seconds.
+- `/__pqshield/stats` — live JSON statistics.
+- `/healthz` — liveness check; returns 204 while the proxy process is serving.
+- `/readyz` — active readiness check; sends the configured GET or HEAD request
+  to the backend and returns 204 for a 2xx backend response, otherwise 503.
+
+Health and readiness responses do not expose backend URLs or error details.
+These routes are on the public listener and should be restricted by firewall or
+an access-control layer where required. Probe traffic does not increment the
+proxied request count, but readiness updates the backend connection status.
+
+The dashboard reports HTTP request counts grouped by the key-exchange group
+negotiated on each client connection. It does not count unique users or TLS
+handshakes. Counters are in memory and reset at restart; they are operational
+metrics, not an audit log.
+
+## Testing and validation
+
+```sh
+go test ./...
+go test -race ./...
+go vet ./...
+gofmt -l .
+git diff --check
+go build -o pq-shield .
+docker build -t pq-shield-proxy:local .
+```
+
+The tests cover hybrid negotiation and classical policy behavior, HTTP and
+verified HTTPS backends, proxy header handling, readiness/liveness, backend
+failure and timeout, larger bodies, concurrent requests, dashboard statistics,
+configuration, and graceful shutdown.
+
+## Known limitations
+
+- TLS authentication still uses classical certificates and signatures.
+- Statistics are in-memory and reset when the process restarts.
+- Dashboard and health routes have no built-in authentication or rate limiting.
+- An active readiness probe can trigger application behavior on its configured
+  path; use a safe endpoint and method.
+- The proxy does not automatically provision or renew public certificates.
+- A successful backend readiness response checks only the configured request;
+  it does not guarantee every application route is healthy.

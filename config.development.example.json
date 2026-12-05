@@ -1,0 +1,12 @@
+{
+  "listen": ":8443",
+  "backend": "http://127.0.0.1:5000",
+  "cert_file": "",
+  "key_file": "",
+  "policy": "allow_classical",
+  "allow_insecure_backend": true,
+  "health_check_path": "/",
+  "health_check_method": "HEAD",
+  "health_check_timeout": "3s",
+  "backend_response_header_timeout": "30s"
+}

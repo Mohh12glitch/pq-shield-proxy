@@ -1,0 +1,17 @@
+services:
+  backend:
+    image: nginx:alpine
+    restart: unless-stopped
+
+  pq-shield:
+    build: .
+    depends_on:
+      - backend
+    ports:
+      - "8443:8443"
+    volumes:
+      - ./config.development.example.json:/etc/pqshield/config.json:ro
+    environment:
+      PQSHIELD_BACKEND: http://backend:80
+      PQSHIELD_ALLOW_INSECURE_BACKEND: "true"
+    restart: unless-stopped

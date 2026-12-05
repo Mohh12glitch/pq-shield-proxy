@@ -10,8 +10,9 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"math/big"
 	"net"
 	"net/http"
@@ -19,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -356,10 +358,10 @@ func TestBackendErrorsDoNotLogURLsOrRequestPaths(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	oldOutput := log.Writer()
 	var logs strings.Builder
-	log.SetOutput(&logs)
-	defer log.SetOutput(oldOutput)
+	oldLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	defer slog.SetDefault(oldLogger)
 
 	req := httptest.NewRequest(http.MethodGet, "http://public.example/private/path?token=request-secret", nil)
 	recorder := httptest.NewRecorder()
@@ -530,4 +532,202 @@ func TestServeUntilShutdownDrainsServer(t *testing.T) {
 		t.Fatal("server did not shut down")
 	}
 	client.CloseIdleConnections()
+}
+
+func TestHealthAndReadinessEndpoints(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/health" || r.Method != http.MethodGet {
+			http.Error(w, "wrong probe", http.StatusNotFound)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer backend.Close()
+	cfg := &Config{Backend: backend.URL, Policy: "allow_classical", AllowInsecureBackend: true, HealthCheckPath: "/health", HealthCheckMethod: http.MethodGet}
+	cfg.applyDefaults()
+	stats := newStats()
+	handler, err := newHandler(cfg, stats)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/healthz", "/readyz"} {
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, path, nil))
+		if recorder.Code != http.StatusNoContent {
+			t.Fatalf("%s returned %d, want 204", path, recorder.Code)
+		}
+	}
+	if got := stats.snapshot().Total; got != 0 {
+		t.Fatalf("operational probes counted as proxied requests: %d", got)
+	}
+	if got := stats.snapshot().BackendStatus; got != "connected" {
+		t.Fatalf("readiness probe did not update backend status: %q", got)
+	}
+
+	backend.Close()
+	ready := httptest.NewRecorder()
+	handler.ServeHTTP(ready, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if ready.Code != http.StatusServiceUnavailable || !strings.Contains(ready.Body.String(), "not ready") {
+		t.Fatalf("unavailable backend readiness response: %d %q", ready.Code, ready.Body.String())
+	}
+	live := httptest.NewRecorder()
+	handler.ServeHTTP(live, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if live.Code != http.StatusNoContent {
+		t.Fatalf("liveness should not depend on backend: got %d", live.Code)
+	}
+}
+
+func TestTrustedHTTPSBackendAndActiveProbe(t *testing.T) {
+	backend := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		_, _ = io.WriteString(w, "legacy application response")
+	}))
+	defer backend.Close()
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: backend.Certificate().Raw})
+	caPath := filepath.Join(t.TempDir(), "backend-ca.pem")
+	if err := os.WriteFile(caPath, certPEM, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &Config{Backend: backend.URL, BackendCAFile: caPath, Policy: "allow_classical", HealthCheckPath: "/health"}
+	cfg.applyDefaults()
+	if err := cfg.validate(); err != nil {
+		t.Fatal(err)
+	}
+	handler, err := newHandler(cfg, newStats())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ready := httptest.NewRecorder()
+	handler.ServeHTTP(ready, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if ready.Code != http.StatusNoContent {
+		t.Fatalf("trusted HTTPS readiness probe failed: %d %q", ready.Code, ready.Body.String())
+	}
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/", nil))
+	if response.Code != http.StatusOK || response.Body.String() != "legacy application response" {
+		t.Fatalf("trusted HTTPS backend proxy response: %d %q", response.Code, response.Body.String())
+	}
+}
+
+func TestBackendTimeoutAndUnavailable(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		time.Sleep(100 * time.Millisecond)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	cfg := &Config{Backend: backend.URL, Policy: "allow_classical", AllowInsecureBackend: true, BackendResponseHeaderTimeout: "20ms"}
+	cfg.applyDefaults()
+	handler, err := newHandler(cfg, newStats())
+	if err != nil {
+		t.Fatal(err)
+	}
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/", nil))
+	if response.Code != http.StatusBadGateway {
+		t.Fatalf("backend response timeout returned %d, want 502", response.Code)
+	}
+	backend.Close()
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/", nil))
+	if response.Code != http.StatusBadGateway {
+		t.Fatalf("unavailable backend returned %d, want 502", response.Code)
+	}
+}
+
+func TestLargeRequestResponseAndConcurrentClients(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(w, r.Body)
+	}))
+	defer backend.Close()
+	cfg := &Config{Backend: backend.URL, Policy: "allow_classical", AllowInsecureBackend: true}
+	cfg.applyDefaults()
+	stats := newStats()
+	handler, err := newHandler(cfg, stats)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tlsCfg, err := newTLSConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shield := httptest.NewUnstartedServer(handler)
+	shield.TLS = tlsCfg
+	shield.StartTLS()
+	defer shield.Close()
+	client := testClient(tls.X25519MLKEM768, tls.X25519)
+	defer client.CloseIdleConnections()
+	body := strings.Repeat("pq-shield", 512*1024)
+	response, err := client.Post(shield.URL+"/large", "text/plain", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	responseBody, readErr := io.ReadAll(response.Body)
+	response.Body.Close()
+	if readErr != nil || response.StatusCode != http.StatusOK || string(responseBody) != body {
+		t.Fatalf("large request/response was not preserved: status=%d bytes=%d err=%v", response.StatusCode, len(responseBody), readErr)
+	}
+	const clients = 40
+	var wg sync.WaitGroup
+	errCh := make(chan error, clients)
+	for i := 0; i < clients; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			resp, requestErr := client.Get(shield.URL + "/")
+			if requestErr != nil {
+				errCh <- requestErr
+				return
+			}
+			io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				errCh <- fmt.Errorf("concurrent response status %d", resp.StatusCode)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for requestErr := range errCh {
+		t.Error(requestErr)
+	}
+	if got := stats.snapshot().Total; got != clients+1 {
+		t.Fatalf("stats lost concurrent traffic: got %d, want %d", got, clients+1)
+	}
+	statsResponse, err := client.Get(shield.URL + "/__pqshield/stats")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer statsResponse.Body.Close()
+	var snapshot StatsSnapshot
+	if err := json.NewDecoder(statsResponse.Body).Decode(&snapshot); err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.Total != clients+1 || snapshot.PQ != clients+1 || snapshot.Classical != 0 {
+		t.Fatalf("live dashboard statistics are inaccurate: %+v", snapshot)
+	}
+}
+
+func TestEnvironmentConfigurationAndProbeValidation(t *testing.T) {
+	t.Setenv("PQSHIELD_LISTEN", "127.0.0.1:9443")
+	t.Setenv("PQSHIELD_BACKEND", "https://example.invalid")
+	t.Setenv("PQSHIELD_POLICY", "require_pq")
+	t.Setenv("PQSHIELD_HEALTH_CHECK_METHOD", "get")
+	t.Setenv("PQSHIELD_HEALTH_CHECK_PATH", "/ready")
+	t.Setenv("PQSHIELD_ALLOW_INSECURE_BACKEND", "false")
+	cfg, err := loadConfig("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Listen != "127.0.0.1:9443" || cfg.Policy != "require_pq" || cfg.HealthCheckMethod != http.MethodGet || cfg.HealthCheckPath != "/ready" {
+		t.Fatalf("environment config was not applied: %+v", cfg)
+	}
+	for _, probePath := range []string{"https://evil.invalid/", "//evil.invalid", "/health?secret=yes", "/health#fragment"} {
+		bad := *cfg
+		bad.HealthCheckPath = probePath
+		if err := bad.validate(); err == nil {
+			t.Errorf("accepted unsafe health probe path %q", probePath)
+		}
+	}
 }
