@@ -1,0 +1,57 @@
+# ---- Built binaries ----
+/pq-shield
+/pq-shield-proxy
+/bin/
+/dist/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# ---- Go test and tool output ----
+*.test
+*.out
+*.prof
+coverage.txt
+coverage.html
+cover.out
+
+# ---- Go workspace and vendoring (project has no dependencies) ----
+go.work
+go.work.sum
+/vendor/
+
+# ---- Secrets: never commit keys, certificates or env files ----
+*.key
+*.pem
+*.crt
+*.cer
+*.csr
+*.p12
+*.pfx
+*.jks
+.env
+.env.*
+!.env.example
+
+# ---- Local and scratch configs (config.example.json is the only one tracked) ----
+/config.json
+config.local.json
+*.local.json
+strict.json
+
+# ---- Logs ----
+*.log
+
+# ---- Editors and OS files ----
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# ---- AI tool local state (AGENTS.md itself stays tracked) ----
+.claude/settings.local.json
