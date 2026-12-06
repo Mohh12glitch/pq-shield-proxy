@@ -749,6 +749,7 @@ func selfSignedCert() (tls.Certificate, error) {
 func loadConfig(configPath string) (*Config, error) {
 	cfg := &Config{}
 	if configPath != "" {
+		// #nosec G304 -- the operator explicitly selects the startup config path.
 		data, err := os.ReadFile(configPath)
 		if err != nil {
 			return nil, err

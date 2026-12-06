@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Format, test, vet, and build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Check Go formatting
+        shell: bash
+        run: |
+          files="$(git ls-files '*.go')"
+          if [[ -z "$files" ]]; then
+            echo "No Go files found"
+            exit 1
+          fi
+          unformatted="$(gofmt -l $files)"
+          if [[ -n "$unformatted" ]]; then
+            echo "These Go files need gofmt:"
+            printf '%s\n' "$unformatted"
+            exit 1
+          fi
+
+      # The current suite contains both unit tests and httptest-based proxy/TLS
+      # integration coverage; keep the run uncached and save line coverage.
+      - name: Run unit and integration tests with coverage
+        run: go test -count=1 -coverprofile=coverage.out -covermode=atomic ./...
+
+      - name: Print function coverage
+        if: always() && hashFiles('coverage.out') != ''
+        run: go tool cover -func=coverage.out
+
+      - name: Run race detector
+        run: go test -race -count=1 ./...
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Verify binary build
+        run: go build -trimpath -o "$RUNNER_TEMP/pq-shield-proxy" .
+
+      - name: Upload coverage report
+        if: always() && hashFiles('coverage.out') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-coverage
+          path: coverage.out
+          if-no-files-found: error
+          retention-days: 14
