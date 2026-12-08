@@ -54,6 +54,8 @@ type Config struct {
 	HealthCheckMethod            string   `json:"health_check_method"`
 	HealthCheckTimeout           string   `json:"health_check_timeout"`
 	BackendResponseHeaderTimeout string   `json:"backend_response_header_timeout"`
+	BackendMaxConnsPerHost       int      `json:"backend_max_conns_per_host"`
+	BackendMaxIdleConnsPerHost   int      `json:"backend_max_idle_conns_per_host"`
 	OperationalAllowedCIDRs      []string `json:"operational_allowed_cidrs"`
 	SecurityEventRetention       string   `json:"security_event_retention"`
 	SecurityEventMax             int      `json:"security_event_max"`
@@ -87,6 +89,12 @@ func (c *Config) applyDefaults() {
 	}
 	if c.BackendResponseHeaderTimeout == "" {
 		c.BackendResponseHeaderTimeout = "30s"
+	}
+	if c.BackendMaxConnsPerHost == 0 {
+		c.BackendMaxConnsPerHost = 256
+	}
+	if c.BackendMaxIdleConnsPerHost == 0 {
+		c.BackendMaxIdleConnsPerHost = 32
 	}
 	if c.OperationalAllowedCIDRs == nil {
 		c.OperationalAllowedCIDRs = []string{"127.0.0.1/32", "::1/128"}
@@ -162,6 +170,12 @@ func (c *Config) validate() error {
 	if _, err := boundedDuration("backend_response_header_timeout", c.BackendResponseHeaderTimeout, 5*time.Minute); err != nil {
 		return err
 	}
+	if c.BackendMaxConnsPerHost < 1 || c.BackendMaxConnsPerHost > 100000 {
+		return errors.New("backend_max_conns_per_host must be between 1 and 100000")
+	}
+	if c.BackendMaxIdleConnsPerHost < 1 || c.BackendMaxIdleConnsPerHost > c.BackendMaxConnsPerHost {
+		return errors.New("backend_max_idle_conns_per_host must be between 1 and backend_max_conns_per_host")
+	}
 	if _, err := boundedDuration("security_event_retention", c.SecurityEventRetention, 30*24*time.Hour); err != nil {
 		return err
 	}
@@ -232,6 +246,8 @@ func applyEnvironment(cfg *Config) error {
 		set  func(int)
 	}{
 		{"PQSHIELD_SECURITY_EVENT_MAX", func(v int) { cfg.SecurityEventMax = v }},
+		{"PQSHIELD_BACKEND_MAX_CONNS_PER_HOST", func(v int) { cfg.BackendMaxConnsPerHost = v }},
+		{"PQSHIELD_BACKEND_MAX_IDLE_CONNS_PER_HOST", func(v int) { cfg.BackendMaxIdleConnsPerHost = v }},
 		{"PQSHIELD_CLASSICAL_ALERT_THRESHOLD", func(v int) { cfg.ClassicalAlertThreshold = v }},
 		{"PQSHIELD_TLS_FAILURE_ALERT_THRESHOLD", func(v int) { cfg.TLSFailureAlertThreshold = v }},
 		{"PQSHIELD_BACKEND_FAILURE_ALERT_THRESHOLD", func(v int) { cfg.BackendFailureAlertThreshold = v }},
@@ -359,6 +375,9 @@ func safeBackendAddress(target *url.URL) string {
 func newBackendTransport(cfg *Config) (*http.Transport, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.DialContext = (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+	transport.MaxConnsPerHost = cfg.BackendMaxConnsPerHost
+	transport.MaxIdleConns = cfg.BackendMaxIdleConnsPerHost
+	transport.MaxIdleConnsPerHost = cfg.BackendMaxIdleConnsPerHost
 	transport.TLSHandshakeTimeout = 10 * time.Second
 	responseHeaderTimeout, err := boundedDuration("backend_response_header_timeout", cfg.BackendResponseHeaderTimeout, 5*time.Minute)
 	if err != nil {

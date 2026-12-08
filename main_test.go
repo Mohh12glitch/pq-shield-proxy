@@ -727,6 +727,8 @@ func TestEnvironmentConfigurationAndProbeValidation(t *testing.T) {
 	t.Setenv("PQSHIELD_OPERATIONAL_ALLOWED_CIDRS", "127.0.0.1/32, 192.0.2.0/24")
 	t.Setenv("PQSHIELD_SECURITY_EVENT_MAX", "750")
 	t.Setenv("PQSHIELD_FAILED_REQUEST_THRESHOLD", "4")
+	t.Setenv("PQSHIELD_BACKEND_MAX_CONNS_PER_HOST", "96")
+	t.Setenv("PQSHIELD_BACKEND_MAX_IDLE_CONNS_PER_HOST", "24")
 	cfg, err := loadConfig("")
 	if err != nil {
 		t.Fatal(err)
@@ -736,6 +738,9 @@ func TestEnvironmentConfigurationAndProbeValidation(t *testing.T) {
 	}
 	if cfg.SecurityEventMax != 750 || cfg.FailedRequestThreshold != 4 || len(cfg.OperationalAllowedCIDRs) != 2 {
 		t.Fatalf("monitoring environment config was not applied: %+v", cfg)
+	}
+	if cfg.BackendMaxConnsPerHost != 96 || cfg.BackendMaxIdleConnsPerHost != 24 {
+		t.Fatalf("backend pool environment config was not applied: max=%d idle=%d", cfg.BackendMaxConnsPerHost, cfg.BackendMaxIdleConnsPerHost)
 	}
 	for _, probePath := range []string{"https://evil.invalid/", "//evil.invalid", "/health?secret=yes", "/health#fragment"} {
 		bad := *cfg

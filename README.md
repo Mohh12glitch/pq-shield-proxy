@@ -77,6 +77,8 @@ are used. Environment variables override JSON values. Supported names are:
 | `PQSHIELD_HEALTH_CHECK_METHOD` | `health_check_method` |
 | `PQSHIELD_HEALTH_CHECK_TIMEOUT` | `health_check_timeout` |
 | `PQSHIELD_BACKEND_RESPONSE_HEADER_TIMEOUT` | `backend_response_header_timeout` |
+| `PQSHIELD_BACKEND_MAX_CONNS_PER_HOST` | `backend_max_conns_per_host` |
+| `PQSHIELD_BACKEND_MAX_IDLE_CONNS_PER_HOST` | `backend_max_idle_conns_per_host` |
 | `PQSHIELD_OPERATIONAL_ALLOWED_CIDRS` | `operational_allowed_cidrs` (comma-separated CIDRs) |
 | `PQSHIELD_SECURITY_EVENT_RETENTION` | `security_event_retention` |
 | `PQSHIELD_SECURITY_EVENT_MAX` | `security_event_max` |
@@ -92,6 +94,10 @@ Boolean values use `true` or `false`. The readiness probe accepts only GET or
 HEAD and an absolute path without a query string or fragment. Its default is
 `HEAD /` with a 3 second timeout. Choose a probe endpoint that is safe for the
 selected method. Every readiness check sends a real request to the backend.
+Upstream connections are capped at 256 per host by default, with up to 32 idle
+connections retained per host. Configure `backend_max_conns_per_host` and
+`backend_max_idle_conns_per_host` to match the backend's capacity; idle
+connections may not exceed the active connection cap.
 
 ## TLS certificates and backend setup
 
