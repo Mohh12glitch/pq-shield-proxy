@@ -140,6 +140,53 @@ func TestMonitorClassifiesEventsAndTracksCrypto(t *testing.T) {
 	}
 }
 
+func TestRequestRateSourceStatePruningAndEviction(t *testing.T) {
+	t.Run("prunes stale sources before adding", func(t *testing.T) {
+		monitor := NewSecurityMonitor(testMonitorConfig())
+		monitor.window = 10 * time.Second
+		monitor.maxSources = 2
+		now := time.Now()
+		monitor.sources["192.0.2.1"] = sourceRate{started: now.Add(-30 * time.Second), lastSeen: now.Add(-30 * time.Second), count: 1}
+		monitor.sources["192.0.2.2"] = sourceRate{started: now, lastSeen: now, count: 1}
+
+		monitor.RecordRequest("192.0.2.3:5000", http.MethodGet)
+
+		if _, exists := monitor.sources["192.0.2.1"]; exists {
+			t.Fatal("stale source was retained")
+		}
+		if len(monitor.sources) != 2 {
+			t.Fatalf("source state exceeded its configured cap: got %d, want 2", len(monitor.sources))
+		}
+		if _, exists := monitor.sources["192.0.2.3"]; !exists {
+			t.Fatal("new source was not recorded after stale state pruning")
+		}
+	})
+
+	t.Run("evicts the oldest source when all entries are active", func(t *testing.T) {
+		monitor := NewSecurityMonitor(testMonitorConfig())
+		monitor.window = 10 * time.Second
+		monitor.maxSources = 2
+		now := time.Now()
+		monitor.sources["192.0.2.1"] = sourceRate{started: now.Add(-4 * time.Second), lastSeen: now.Add(-4 * time.Second), count: 1}
+		monitor.sources["192.0.2.2"] = sourceRate{started: now.Add(-time.Second), lastSeen: now.Add(-time.Second), count: 1}
+
+		monitor.RecordRequest("192.0.2.3:5000", http.MethodGet)
+
+		if _, exists := monitor.sources["192.0.2.1"]; exists {
+			t.Fatal("oldest source was not evicted")
+		}
+		if _, exists := monitor.sources["192.0.2.2"]; !exists {
+			t.Fatal("newer source was evicted")
+		}
+		if _, exists := monitor.sources["192.0.2.3"]; !exists {
+			t.Fatal("new source was not recorded after eviction")
+		}
+		if len(monitor.sources) != 2 {
+			t.Fatalf("source state exceeded its configured cap: got %d, want 2", len(monitor.sources))
+		}
+	})
+}
+
 func TestBackendAndTLSFailureAlerts(t *testing.T) {
 	cfg := testMonitorConfig()
 	cfg.BackendFailureAlertThreshold = 2

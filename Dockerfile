@@ -1,8 +1,9 @@
 FROM golang:1.27.4-alpine AS build
 
 WORKDIR /src
+ENV GOTOOLCHAIN=local
 COPY go.mod ./
-COPY main.go dashboard.html ./
+COPY *.go dashboard.html ./
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/pq-shield .
 
 FROM scratch

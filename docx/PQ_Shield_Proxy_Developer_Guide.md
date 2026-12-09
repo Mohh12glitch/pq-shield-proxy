@@ -7,7 +7,7 @@ Project documentation · 5 December 2026
 
 | Area | Current implementation |
 |---|---|
-| Language | Go 1.25 or newer |
+| Language | Go 1.27.4 or newer |
 | Public listener | TLS 1.3 minimum |
 | Key exchange | Prefers X25519MLKEM768 when supported |
 | Backend connection | HTTP or HTTPS; HTTPS certificate verification stays enabled |
@@ -37,7 +37,7 @@ The two network legs have separate security properties. The public listener alwa
 
 ## 2. Build and run
 
-Requirements: Go 1.25 or newer. Run these commands from the project root:
+Requirements: Go 1.27.4 or newer. Run these commands from the project root:
 
 ~~~sh
 go test ./...

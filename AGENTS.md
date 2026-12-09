@@ -6,7 +6,7 @@ Instructions for AI coding agents (opencode, Claude Code, Codex, Cursor and simi
 
 - **What:** a Go reverse proxy that terminates client TLS 1.3 and prefers the hybrid post-quantum key exchange `X25519MLKEM768` (ML-KEM, FIPS 203, plus X25519), then forwards to an unchanged legacy backend.
 - **Flow:** `Client --(TLS 1.3, hybrid KEX if supported)--> PQ Shield --(http:// or https://)--> Backend`
-- **Stack:** Go 1.25+, standard library only, a single `main` package. No third-party dependencies.
+- **Stack:** Go 1.27.4+, standard library only, a single `main` package. No third-party dependencies.
 - **Test command:** `go test ./...` (must pass before every commit).
 - **Default port:** `:8443`. Dashboard at `/__pqshield/`, JSON stats at `/__pqshield/stats`.
 - **Branch:** `master`. Repo: https://github.com/Mohh12glitch/pq-shield-proxy
@@ -44,7 +44,7 @@ Style rules:
 | `config.production.example.json` | Production-oriented HTTPS config template |
 | `Dockerfile`, `docker-compose.yml` | Minimal container image and local demo stack |
 | `.dockerignore` | Excludes local metadata, docs and secret files from Docker build context |
-| `go.mod` | `module pq-shield-proxy`, `go 1.25` |
+| `go.mod` | `module pq-shield-proxy`, `go 1.27.4` |
 | `README.md` | User-facing docs |
 | `SECURITY.md` | Security model and deployment checklist |
 | `.gitignore` | Keeps binaries, keys, certificates and local configs out of git |
@@ -64,6 +64,8 @@ Style rules:
   "health_check_method": "HEAD",
   "health_check_timeout": "3s",
   "backend_response_header_timeout": "30s",
+  "backend_max_conns_per_host": 256,
+  "backend_max_idle_conns_per_host": 32,
   "operational_allowed_cidrs": ["127.0.0.1/32", "::1/128"],
   "security_event_retention": "24h",
   "security_event_max": 2000,
@@ -113,6 +115,8 @@ To test `require_pq`, copy the example config to a new file, change `policy`, an
 | `health_check_method` | `GET` or `HEAD` used by `/readyz` | `HEAD` |
 | `health_check_timeout` | Active readiness probe timeout, maximum 30 seconds | `3s` |
 | `backend_response_header_timeout` | Maximum wait for upstream response headers, maximum 5 minutes | `30s` |
+| `backend_max_conns_per_host` | Maximum active upstream connections per host, 1–100000 | `256` |
+| `backend_max_idle_conns_per_host` | Maximum retained idle upstream connections per host; 1–`backend_max_conns_per_host` | `32` |
 | `operational_allowed_cidrs` | Peer IP ranges allowed to access dashboard, stats, health and security APIs | loopback only |
 | `security_event_retention` | Event age limit, maximum 30 days | `24h` |
 | `security_event_max` | Maximum retained events, 1–100000 | `2000` |
@@ -124,7 +128,7 @@ To test `require_pq`, copy the example config to a new file, change `policy`, an
 | `failed_request_threshold` | 401/403/404 responses per source before an event/alert | `5` |
 | `request_rate_threshold` | Requests per source during `security_window` before an alert | `120` |
 
-`Config.validate` rejects: an unknown policy, a relative or hostless backend URL, a scheme other than http or https, embedded credentials, a URL fragment, `http://` without the opt-in flag, only one of cert or key, unsafe probe paths/methods, invalid timeouts, invalid CIDRs and out-of-range monitoring bounds. Environment variables prefixed with `PQSHIELD_` override corresponding JSON fields; see README for the full list.
+`Config.validate` rejects: an unknown policy, a relative or hostless backend URL, a scheme other than http or https, embedded credentials, a URL fragment, `http://` without the opt-in flag, only one of cert or key, unsafe probe paths/methods, invalid timeouts, invalid CIDRs and out-of-range monitoring bounds. `backend_max_conns_per_host` must be 1–100000; `backend_max_idle_conns_per_host` must be at least 1 and no greater than the active connection limit. Environment variables prefixed with `PQSHIELD_` override corresponding JSON fields. The README contains the complete configuration and environment-variable reference, including `PQSHIELD_BACKEND_MAX_CONNS_PER_HOST` and `PQSHIELD_BACKEND_MAX_IDLE_CONNS_PER_HOST`.
 
 ## 6. Security invariants (do not change without explicit approval)
 

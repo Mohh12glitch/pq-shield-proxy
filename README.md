@@ -21,7 +21,7 @@ disabled unless explicitly opted into, for example for a trusted local network.
 
 ## Requirements
 
-- Go 1.25 or newer for local builds.
+- Go 1.27.4 or newer for local builds (`GOTOOLCHAIN=local` is used in CI and Docker builds).
 - A TLS certificate and private key for a production listener.
 - Docker Compose for the included local deployment example (optional).
 
