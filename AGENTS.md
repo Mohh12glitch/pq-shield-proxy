@@ -6,7 +6,7 @@ Instructions for AI coding agents (opencode, Claude Code, Codex, Cursor and simi
 
 - **What:** a Go reverse proxy that terminates client TLS 1.3 and prefers the hybrid post-quantum key exchange `X25519MLKEM768` (ML-KEM, FIPS 203, plus X25519), then forwards to an unchanged legacy backend.
 - **Flow:** `Client --(TLS 1.3, hybrid KEX if supported)--> PQ Shield --(http:// or https://)--> Backend`
-- **Stack:** Go 1.27.4+, standard library only, a single `main` package. No third-party dependencies.
+- **Stack:** Go 1.27.5+, standard library only, a single `main` package. No third-party dependencies.
 - **Test command:** `go test ./...` (must pass before every commit).
 - **Default port:** `:8443`. Dashboard at `/__pqshield/`, JSON stats at `/__pqshield/stats`.
 - **Branch:** `master`. Repo: https://github.com/Mohh12glitch/pq-shield-proxy
@@ -44,7 +44,7 @@ Style rules:
 | `config.production.example.json` | Production-oriented HTTPS config template |
 | `Dockerfile`, `docker-compose.yml` | Minimal container image and local demo stack |
 | `.dockerignore` | Excludes local metadata, docs and secret files from Docker build context |
-| `go.mod` | `module pq-shield-proxy`, `go 1.27.4` |
+| `go.mod` | `module pq-shield-proxy`, `go 1.27.4`, `toolchain go1.27.5` |
 | `README.md` | User-facing docs |
 | `SECURITY.md` | Security model and deployment checklist |
 | `.gitignore` | Keeps binaries, keys, certificates and local configs out of git |
