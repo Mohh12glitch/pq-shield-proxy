@@ -62,7 +62,11 @@ go build -o pq-shield .
 ```
 
 `-config` is optional. Without it, environment variables and built-in defaults
-are used. Environment variables override JSON values. Supported names are:
+are used. Environment variables override JSON values. The config file is decoded
+strictly: an unknown field name stops startup with an error that names the field
+(`{"polcy":"require_pq"}` is rejected instead of quietly running as
+`allow_classical`), and data after the JSON object is rejected too. Supported
+environment variable names are:
 
 | Variable | Config field |
 |---|---|
@@ -72,6 +76,7 @@ are used. Environment variables override JSON values. Supported names are:
 | `PQSHIELD_KEY_FILE` | `key_file` |
 | `PQSHIELD_POLICY` | `policy` |
 | `PQSHIELD_ALLOW_INSECURE_BACKEND` | `allow_insecure_backend` |
+| `PQSHIELD_PRESERVE_HOST` | `preserve_host` |
 | `PQSHIELD_BACKEND_CA_FILE` | `backend_ca_file` |
 | `PQSHIELD_HEALTH_CHECK_PATH` | `health_check_path` |
 | `PQSHIELD_HEALTH_CHECK_METHOD` | `health_check_method` |
@@ -117,6 +122,43 @@ The production example uses `require_pq`, HTTPS to the backend and mounted
 listener certificate paths. Replace the example backend name and provide the
 certificate files using your deployment's secret mechanism before starting.
 
+## Upstream Host header
+
+By default the proxy sends the backend URL's address as the `Host` header, so
+existing deployments are unchanged. Legacy applications that rely on virtual
+hosts, absolute redirects, cookies or CSRF origin checks can need the client's
+original host instead. Set `preserve_host` to `true` (or
+`PQSHIELD_PRESERVE_HOST=true`) to forward the client's `Host` unchanged. The
+default is `false`.
+
+Preserving the host changes only the request header. HTTPS backend certificate
+and hostname verification still uses the backend URL, so this option cannot be
+used to bypass certificate checks.
+
+## Scanning any HTTPS server
+
+`pq-shield scan` inspects a remote HTTPS endpoint without changing it. The
+port defaults to 443 when omitted. It runs three separate handshakes: one with
+the default client preferences, one restricted to the hybrid `X25519MLKEM768`
+group, and one restricted to classical groups (`X25519`, `P-256`). The report
+shows the negotiated TLS version and key-exchange group, whether that group is
+hybrid ML-KEM, the certificate signature algorithm and expiry, and whether the
+server accepts hybrid and classical-only key exchange.
+
+Certificate and hostname verification stays enabled. An untrusted, expired or
+mismatched certificate is reported as a finding and makes the command exit with
+status 1; verification is never turned off. `--timeout` sets the per-probe
+timeout (default `10s`), and `--json` prints the report as JSON:
+
+```sh
+go run . scan example.com:443
+go run . scan --json example.com
+go run . scan --timeout 5s example.com:443
+```
+
+Hybrid key exchange does not make the remote certificate or signature
+post-quantum.
+
 ## Docker deployment
 
 The local Compose example starts an Nginx backend and the proxy:
@@ -146,9 +188,11 @@ system CA certificates for verified HTTPS upstreams.
 
 - `/__pqshield/` — dashboard, refreshed every two seconds.
 - `/__pqshield/stats` — live JSON statistics.
-- `/healthz` — liveness check; returns 204 while the proxy process is serving.
-- `/readyz` — active readiness check; sends the configured GET or HEAD request
-  to the backend and returns 204 for a 2xx backend response, otherwise 503.
+- `/__pqshield/healthz` — liveness check; returns 204 while the proxy process is
+  serving.
+- `/__pqshield/readyz` — active readiness check; sends the configured GET or
+  HEAD request to the backend and returns 204 for a 2xx backend response,
+  otherwise 503.
 - `/__pqshield/security/summary` — threat counters and event category/severity
   totals.
 - `/__pqshield/security/event-stats` — event totals and monitoring counters.
@@ -164,9 +208,22 @@ The check uses the TCP peer address, not client-supplied forwarding headers. A
 load balancer therefore needs to be included in the allowlist and separately
 protect access to the proxy. These routes have no user authentication.
 
+Only `/__pqshield` and paths under `/__pqshield/` are handled by the proxy
+itself. Every other path is forwarded to the backend exactly as sent, including
+double slashes, dot segments and percent-encoded characters; the proxy does not
+redirect or clean those paths. The allowlist is enforced inside the operational
+handlers, so a path that merely looks like an operational route after
+normalisation cannot bypass it.
+
 Health and readiness responses do not expose backend URLs or error details.
 Probe traffic does not increment proxied request counts, but readiness updates
 backend status and threat monitoring.
+
+**Breaking change:** the proxy's own probe endpoints moved from `/healthz` and
+`/readyz` to `/__pqshield/healthz` and `/__pqshield/readyz`. `/healthz` and
+`/readyz` are now ordinary application paths forwarded to the backend, so a
+legacy app can serve its own health endpoints. Update load balancer, container
+and uptime checks to the new paths.
 
 Threat monitoring records completed TLS connection versions/groups, failed
 handshakes, classical-only connections, backend transport failures/timeouts,
@@ -177,8 +234,17 @@ Patterns are recorded by rule ID, not by saving the request URL, query or body.
 Threshold events are rate-limited by `alert_cooldown`; no external notification
 service is contacted.
 
+HTTP server panics and internal errors are logged with their message and stack
+or error text, capped at 1024 bytes, so crashes can be debugged. TLS handshake
+failures log the reported error text as well. Request URLs, query strings,
+headers and bodies are not added to these logs.
+
 `security_event_max` bounds retained records and `security_event_retention`
-expires old entries. Default alert thresholds are one classical connection,
+expires old entries. When the store is full, the oldest event of the lowest
+severity is evicted first, so a flood of low-severity records cannot erase
+alerts. Classical-key-exchange events are stored at most once per source IP per
+`security_window`; the connection counters still count every connection.
+Default alert thresholds are one classical connection,
 five failed TLS handshakes, three backend failures, five repeated 401/403/404
 responses, and 120 requests per source per `security_window`.
 
@@ -187,12 +253,17 @@ negotiated on each client connection. It does not count unique users or TLS
 handshakes. Counters are in memory and reset at restart; they are operational
 metrics, not an audit log.
 
-The separate cryptographic inventory counts completed TLS connections. It
-reports the certificate signature algorithm encoded in the configured listener
-certificate separately from observed negotiated TLS versions and key-exchange
-groups. It does not observe each connection's CertificateVerify signature
-scheme. PQ adoption samples are process-local, minute-bucketed snapshots from
-real completed connections and reset at restart.
+The separate cryptographic inventory counts completed TLS connections. A
+connection is recorded once, only after its TLS handshake has completed and the
+server has read a request on it, so HTTP/1.1 keep-alive and HTTP/2 requests on
+one connection count once. A client that rejects the certificate never becomes
+an observed connection; it is recorded as a failed handshake instead. The
+listener offers HTTP/2 and HTTP/1.1 over TLS 1.3. It reports the certificate
+signature algorithm encoded in the configured listener certificate separately
+from observed negotiated TLS versions and key-exchange groups. It does not
+observe each connection's CertificateVerify signature scheme. PQ adoption
+samples are process-local, minute-bucketed snapshots from real completed
+connections and reset at restart.
 
 ## Testing and validation
 
@@ -213,6 +284,10 @@ configuration, graceful shutdown, event retention and concurrency, TLS
 inventory, conservative threat observations, alert thresholds/cooldowns,
 operational CIDR access control, API pagination and dashboard monitoring.
 
+The GitHub Actions workflows in `.github/workflows/` run formatting, unit and
+integration tests, the race detector, `go vet`, a binary build, `govulncheck`,
+`gosec` and a secret scan on every push and pull request.
+
 ## Known limitations
 
 - TLS authentication still uses classical certificates and signatures.
@@ -231,3 +306,7 @@ operational CIDR access control, API pagination and dashboard monitoring.
 - The proxy does not automatically provision or renew public certificates.
 - A successful backend readiness response checks only the configured request;
   it does not guarantee every application route is healthy.
+
+## License
+
+MIT. See [LICENSE](LICENSE). Copyright (c) 2026 Mohit Kumar Yadav.

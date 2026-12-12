@@ -8,6 +8,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -49,6 +50,7 @@ type Config struct {
 	KeyFile                      string   `json:"key_file"`
 	Policy                       string   `json:"policy"`
 	AllowInsecureBackend         bool     `json:"allow_insecure_backend"`
+	PreserveHost                 bool     `json:"preserve_host"`
 	BackendCAFile                string   `json:"backend_ca_file"`
 	HealthCheckPath              string   `json:"health_check_path"`
 	HealthCheckMethod            string   `json:"health_check_method"`
@@ -262,12 +264,20 @@ func applyEnvironment(cfg *Config) error {
 			setting.set(parsed)
 		}
 	}
-	if value := os.Getenv("PQSHIELD_ALLOW_INSECURE_BACKEND"); value != "" {
-		allow, err := strconv.ParseBool(value)
-		if err != nil {
-			return errors.New("PQSHIELD_ALLOW_INSECURE_BACKEND must be true or false")
+	for _, setting := range []struct {
+		name string
+		set  func(bool)
+	}{
+		{"PQSHIELD_ALLOW_INSECURE_BACKEND", func(v bool) { cfg.AllowInsecureBackend = v }},
+		{"PQSHIELD_PRESERVE_HOST", func(v bool) { cfg.PreserveHost = v }},
+	} {
+		if value := os.Getenv(setting.name); value != "" {
+			parsed, err := strconv.ParseBool(value)
+			if err != nil {
+				return fmt.Errorf("%s must be true or false", setting.name)
+			}
+			setting.set(parsed)
 		}
-		cfg.AllowInsecureBackend = allow
 	}
 	return nil
 }
@@ -362,7 +372,7 @@ func groupInfo(r *http.Request) (string, bool) {
 		return "none", false
 	}
 	name := r.TLS.CurveID.String()
-	return name, strings.Contains(name, "MLKEM")
+	return name, isHybridKeyExchange(name)
 }
 
 func safeBackendAddress(target *url.URL) string {
@@ -466,6 +476,13 @@ func newHandler(cfg *Config, stats *Stats, monitors ...*SecurityMonitor) (http.H
 		Transport: transport,
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(target)
+			// SetURL clears the upstream Host so the backend address is used.
+			// Legacy virtual hosts, redirects, cookies and CSRF origin checks
+			// can need the client's original host instead. TLS verification
+			// still uses the backend URL: this changes only the Host header.
+			if cfg.PreserveHost {
+				pr.Out.Host = pr.In.Host
+			}
 			// Do not let client-supplied forwarding metadata be mistaken for
 			// values asserted by this proxy.
 			for header := range pr.Out.Header {
@@ -533,7 +550,9 @@ func newHandler(cfg *Config, stats *Stats, monitors ...*SecurityMonitor) (http.H
 			slog.Error("could not encode stats response", "error_type", fmt.Sprintf("%T", err))
 		}
 	})
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+	// Keep the application's own /healthz and /readyz reachable: the proxy's
+	// operational probes live under the reserved /__pqshield/ prefix.
+	mux.HandleFunc("/__pqshield/healthz", func(w http.ResponseWriter, r *http.Request) {
 		if !operationalAccessAllowed(r.RemoteAddr, allowedPrefixes) {
 			operationalDenied(w)
 			return
@@ -548,7 +567,7 @@ func newHandler(cfg *Config, stats *Stats, monitors ...*SecurityMonitor) (http.H
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.WriteHeader(http.StatusNoContent)
 	})
-	mux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/__pqshield/readyz", func(w http.ResponseWriter, r *http.Request) {
 		if !operationalAccessAllowed(r.RemoteAddr, allowedPrefixes) {
 			operationalDenied(w)
 			return
@@ -594,18 +613,31 @@ func newHandler(cfg *Config, stats *Stats, monitors ...*SecurityMonitor) (http.H
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'")
 		_, _ = w.Write(dashboardHTML)
 	})
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+	proxyRequest := func(w http.ResponseWriter, r *http.Request) {
 		group, pq := groupInfo(r)
 		stats.record(group, pq)
 		monitor.RecordRequest(r.RemoteAddr, r.Method)
 		slog.Info("proxied request", "remote_addr", r.RemoteAddr, "method", r.Method, "key_exchange", group, "pq", pq)
 		proxy.ServeHTTP(w, r)
-	})
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Observe the raw escaped path before ServeMux canonicalizes traversal paths.
+		// Observe the raw escaped path before any routing can canonicalize it.
 		monitor.RecordSuspiciousRequest(r.RemoteAddr, r.URL.EscapedPath())
-		mux.ServeHTTP(w, r)
+		// ServeMux answers //a//b and /a/../b with a 307 redirect. Send only the
+		// reserved operational namespace through it; every application path goes
+		// to the backend unchanged, including its escaped form.
+		if isOperationalPath(r.URL.Path) {
+			mux.ServeHTTP(w, r)
+			return
+		}
+		proxyRequest(w, r)
 	}), nil
+}
+
+// isOperationalPath reports whether the decoded request path belongs to the
+// proxy's reserved operational namespace rather than the backend application.
+func isOperationalPath(requestPath string) bool {
+	return requestPath == "/__pqshield" || strings.HasPrefix(requestPath, "/__pqshield/")
 }
 
 // newTLSConfig builds the public-facing TLS settings.
@@ -614,7 +646,10 @@ func newTLSConfig(cfg *Config) (*tls.Config, error) {
 }
 
 func newTLSConfigWithMonitor(cfg *Config, monitor *SecurityMonitor) (*tls.Config, error) {
-	tc := &tls.Config{MinVersion: tls.VersionTLS13}
+	// GetConfigForClient returns this config for every accepted handshake, so the
+	// ALPN list must be set here; a clone created by the HTTP server would
+	// otherwise be replaced by a copy without ALPN.
+	tc := &tls.Config{MinVersion: tls.VersionTLS13, NextProtos: []string{"h2", "http/1.1"}}
 
 	switch cfg.Policy {
 	case "require_pq":
@@ -647,28 +682,15 @@ func newTLSConfigWithMonitor(cfg *Config, monitor *SecurityMonitor) (*tls.Config
 	tc.Certificates = []tls.Certificate{cert}
 	if monitor != nil {
 		policy := cfg.Policy
-		verifyConnection := tc.VerifyConnection
 		tc.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
 			if policy == "require_pq" && !containsHybridGroup(hello.SupportedCurves) && hello.Conn != nil {
 				monitor.MarkPolicyRejection(hello.Conn.RemoteAddr().String(), hello.SupportedCurves)
 				return nil, nil
 			}
-			connectionConfig := tc.Clone()
-			connectionConfig.GetConfigForClient = nil
-			remoteAddr := ""
-			if hello.Conn != nil {
-				remoteAddr = hello.Conn.RemoteAddr().String()
-			}
-			connectionConfig.VerifyConnection = func(state tls.ConnectionState) error {
-				if verifyConnection != nil {
-					if err := verifyConnection(state); err != nil {
-						return err
-					}
-				}
-				monitor.RecordTLSConnection(remoteAddr, state)
-				return nil
-			}
-			return connectionConfig, nil
+			// GetConfigForClient is not called recursively for this result.
+			// Connections are recorded from http.Server.ConnState after the
+			// handshake completes, not here.
+			return tc, nil
 		}
 	}
 	return tc, nil
@@ -765,6 +787,26 @@ func selfSignedCert() (tls.Certificate, error) {
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, nil
 }
 
+// decodeConfig parses exactly one JSON object and rejects unknown fields, so a
+// misspelled setting cannot be silently ignored and fall back to a default.
+func decodeConfig(data []byte, cfg *Config) error {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(cfg); err != nil {
+		var typeErr *json.UnmarshalTypeError
+		if errors.As(err, &typeErr) && typeErr.Field != "" {
+			// UnmarshalTypeError can include the offending value; report only
+			// the field and expected type so configuration data is not echoed.
+			return fmt.Errorf("config field %q has the wrong type (want %s)", typeErr.Field, typeErr.Type)
+		}
+		return fmt.Errorf("parsing config file: %w", err)
+	}
+	if err := decoder.Decode(new(json.RawMessage)); !errors.Is(err, io.EOF) {
+		return errors.New("config file must contain exactly one JSON object and no trailing data")
+	}
+	return nil
+}
+
 func loadConfig(configPath string) (*Config, error) {
 	cfg := &Config{}
 	if configPath != "" {
@@ -773,8 +815,8 @@ func loadConfig(configPath string) (*Config, error) {
 		if err != nil {
 			return nil, err
 		}
-		if err := json.Unmarshal(data, cfg); err != nil {
-			return nil, fmt.Errorf("parsing config file: %w", err)
+		if err := decodeConfig(data, cfg); err != nil {
+			return nil, err
 		}
 	}
 	if err := applyEnvironment(cfg); err != nil {
@@ -786,6 +828,9 @@ func loadConfig(configPath string) (*Config, error) {
 
 func main() {
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
+	if len(os.Args) > 1 && os.Args[1] == "scan" {
+		os.Exit(runScanCommand(os.Args[2:], os.Stdout, os.Stderr, ScanOptions{}))
+	}
 	configPath := flag.String("config", "", "path to JSON config file (optional)")
 	flag.Parse()
 
@@ -813,6 +858,7 @@ func main() {
 		Handler:           handler,
 		ErrorLog:          securityServerLogger(monitor),
 		TLSConfig:         tlsCfg,
+		ConnState:         newTLSConnectionRecorder(monitor),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    1 << 20,

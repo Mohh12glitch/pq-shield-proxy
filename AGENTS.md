@@ -10,6 +10,7 @@ Instructions for AI coding agents (opencode, Claude Code, Codex, Cursor and simi
 - **Test command:** `go test ./...` (must pass before every commit).
 - **Default port:** `:8443`. Dashboard at `/__pqshield/`, JSON stats at `/__pqshield/stats`.
 - **Branch:** `master`. Repo: https://github.com/Mohh12glitch/pq-shield-proxy
+- **License:** MIT, copyright holder Mohit Kumar Yadav (see `LICENSE`).
 
 **Honesty rule.** The proxy gives post-quantum *key exchange* only. Certificates and signatures are still classical, because post-quantum certificates do not exist in the Web PKI yet. Never write docs, UI text, comments or commit messages claiming "fully quantum-safe" or "post-quantum authentication". "PQ protected" means the key exchange was hybrid ML-KEM, nothing more.
 
@@ -33,20 +34,26 @@ Style rules:
 | File | Purpose |
 | --- | --- |
 | `main.go` | Configuration, TLS setup, reverse proxy, request stats and startup |
-| `security_events.go` | Event schema, bounded concurrent event storage and severity/category definitions |
-| `threat_monitor.go` | TLS inventory, threat detectors, alert thresholds/cooldowns and connection tracking |
+| `security_events.go` | Event schema, bounded concurrent event storage with incremental pruning, severity-aware eviction and maintained summary counts |
+| `threat_monitor.go` | TLS inventory, threat detectors, alert thresholds/cooldowns (windows pruned at most once per window) and connection tracking |
 | `security_http.go` | CIDR authorization and JSON security APIs |
-| `security_log.go` | Structured recording of HTTP server TLS handshake failures |
+| `security_log.go` | Structured recording of HTTP server TLS handshake failures, panics and internal errors with a length-capped detail |
+| `scan.go` | Outbound `scan` subcommand: TLS version, key-exchange group, hybrid detection and certificate details |
 | `main_test.go`, `security_test.go` | Proxy/TLS integration tests and event, alert, API and inventory tests |
+| `performance_test.go` | Proxy throughput, TLS handshake and security-monitoring benchmarks |
+| `PERFORMANCE.md` | Reproducible local performance notes and measured results |
+| `RELEASE_CHECKLIST.md` | Manual release validation checklist |
 | `dashboard.html` | Live dashboard, embedded into the binary with `//go:embed` |
 | `config.example.json` | Backward-compatible local development config |
 | `config.development.example.json` | Local development config |
 | `config.production.example.json` | Production-oriented HTTPS config template |
 | `Dockerfile`, `docker-compose.yml` | Minimal container image and local demo stack |
 | `.dockerignore` | Excludes local metadata, docs and secret files from Docker build context |
+| `.github/workflows/` | CI and security-scanning workflows |
 | `go.mod` | `module pq-shield-proxy`, `go 1.27.4`, `toolchain go1.27.5` |
 | `README.md` | User-facing docs |
 | `SECURITY.md` | Security model and deployment checklist |
+| `LICENSE` | MIT license, holder Mohit Kumar Yadav |
 | `.gitignore` | Keeps binaries, keys, certificates and local configs out of git |
 
 `config.example.json` currently contains:
@@ -59,6 +66,7 @@ Style rules:
   "key_file": "",
   "policy": "allow_classical",
   "allow_insecure_backend": true,
+  "preserve_host": false,
   "backend_ca_file": "",
   "health_check_path": "/",
   "health_check_method": "HEAD",
@@ -99,6 +107,13 @@ Manual end-to-end check (dev mode uses a self-signed certificate, hence `-k`):
 5. Stats: `curl -k https://localhost:8443/__pqshield/stats`
 6. Optional, needs OpenSSL 3.5+: `openssl s_client -groups X25519MLKEM768 -connect localhost:8443`
 
+Scan any HTTPS server (verification stays on; `--json` for scripting):
+
+```
+./pq-shield scan example.com:443
+./pq-shield scan --json example.com
+```
+
 To test `require_pq`, copy the example config to a new file, change `policy`, and delete that file afterwards (see section 8).
 
 ## 5. Configuration reference
@@ -110,9 +125,10 @@ To test `require_pq`, copy the example config to a new file, change `policy`, an
 | `cert_file`, `key_file` | Listener certificate and key. Set both or neither. Neither gives a self-signed dev certificate (30 days, `localhost`, `127.0.0.1`, `::1`) | empty |
 | `policy` | `allow_classical` or `require_pq` | `allow_classical` |
 | `allow_insecure_backend` | Must be `true` to allow an `http://` backend | `false` |
+| `preserve_host` | Send the client's `Host` to the backend instead of the backend URL's address; TLS verification still uses the backend URL | `false` |
 | `backend_ca_file` | Optional PEM CA bundle appended to system roots for HTTPS backends | empty |
-| `health_check_path` | Backend path probed by `/readyz`, with no query or fragment | `/` |
-| `health_check_method` | `GET` or `HEAD` used by `/readyz` | `HEAD` |
+| `health_check_path` | Backend path probed by `/__pqshield/readyz`, with no query or fragment | `/` |
+| `health_check_method` | `GET` or `HEAD` used by `/__pqshield/readyz` | `HEAD` |
 | `health_check_timeout` | Active readiness probe timeout, maximum 30 seconds | `3s` |
 | `backend_response_header_timeout` | Maximum wait for upstream response headers, maximum 5 minutes | `30s` |
 | `backend_max_conns_per_host` | Maximum active upstream connections per host, 1–100000 | `256` |
@@ -128,7 +144,7 @@ To test `require_pq`, copy the example config to a new file, change `policy`, an
 | `failed_request_threshold` | 401/403/404 responses per source before an event/alert | `5` |
 | `request_rate_threshold` | Requests per source during `security_window` before an alert | `120` |
 
-`Config.validate` rejects: an unknown policy, a relative or hostless backend URL, a scheme other than http or https, embedded credentials, a URL fragment, `http://` without the opt-in flag, only one of cert or key, unsafe probe paths/methods, invalid timeouts, invalid CIDRs and out-of-range monitoring bounds. `backend_max_conns_per_host` must be 1–100000; `backend_max_idle_conns_per_host` must be at least 1 and no greater than the active connection limit. Environment variables prefixed with `PQSHIELD_` override corresponding JSON fields. The README contains the complete configuration and environment-variable reference, including `PQSHIELD_BACKEND_MAX_CONNS_PER_HOST` and `PQSHIELD_BACKEND_MAX_IDLE_CONNS_PER_HOST`.
+`Config.validate` rejects: an unknown policy, a relative or hostless backend URL, a scheme other than http or https, embedded credentials, a URL fragment, `http://` without the opt-in flag, only one of cert or key, unsafe probe paths/methods, invalid timeouts, invalid CIDRs and out-of-range monitoring bounds. `backend_max_conns_per_host` must be 1–100000; `backend_max_idle_conns_per_host` must be at least 1 and no greater than the active connection limit. Config files are decoded strictly: an unknown field (for example `polcy`) and any data after the JSON object are startup errors, and the error names the bad field. Environment variables prefixed with `PQSHIELD_` override corresponding JSON fields. The README contains the complete configuration and environment-variable reference, including `PQSHIELD_BACKEND_MAX_CONNS_PER_HOST`, `PQSHIELD_BACKEND_MAX_IDLE_CONNS_PER_HOST` and `PQSHIELD_PRESERVE_HOST`.
 
 ## 6. Security invariants (do not change without explicit approval)
 
@@ -137,13 +153,13 @@ Each of these is deliberate and, where noted, covered by a test. If a task requi
 **TLS**
 1. The listener enforces TLS 1.3 minimum.
 2. `require_pq` allows only `X25519MLKEM768`. `allow_classical` prefers `X25519MLKEM768`, then `X25519`, then `CurveP256`. Tested.
-3. Never use `InsecureSkipVerify` in non-test code. HTTPS backend certificates and hostnames are always verified. It appears only on the test client in `main_test.go`.
+3. Never use `InsecureSkipVerify` in non-test code. HTTPS backend certificates and hostnames are always verified. It appears only on the test client in `main_test.go`. `preserve_host` changes only the outbound `Host` header; backend TLS verification still uses the backend URL.
 4. Plain-HTTP backends stay opt-in through `allow_insecure_backend`. Only the example config enables it.
 
 **Headers and data exposure**
 5. `X-PQ-Shield-Group` and `X-PQ-Shield-PQ` are set (overwritten) on the outbound request, never trusted from the client. Responses get `X-PQ-Shield` and `X-Content-Type-Options: nosniff`.
 6. Stats expose only the backend scheme and host, never its path or query. Tested with a secret in the URL.
-7. Backend failures return a generic `502 backend unavailable`. Details go to the log only. `context.Canceled` is not counted as a backend failure.
+7. Backend failures return a generic `502 backend unavailable`. Details go to the log only. `context.Canceled` is not counted as a backend failure. HTTP server panic and internal-error logs keep the message and stack or error text, capped at 1024 bytes; never add request URLs, query strings, headers or bodies, and the HTTP server supplies none. Tested.
 
 **Endpoints**
 8. Dashboard, stats, liveness and readiness endpoints accept GET and HEAD only (405 with `Allow: GET, HEAD` otherwise). Tested.
@@ -153,16 +169,17 @@ Each of these is deliberate and, where noted, covered by a test. If a task requi
 12. The stats JSON field names (`started`, `total_requests`, `pq_protected`, `classical_only`, `by_key_exchange_group`, `policy`, `tls_version`, `backend`, `backend_status`, `backend_checked_at`) are a public contract with the dashboard. Rename one only if you update `dashboard.html` and the tests in the same change. `backend_status` is `awaiting_request`, `connected` or `unavailable`.
     `TestDashboardServedAndDoesNotCountAsTraffic` also requires the served page to contain the text `Security overview` (it is in the `<title>`), so keep it. The dashboard may use only inline CSS and JS and same-origin `fetch`: the CSP blocks external fonts, images (including `data:` URLs), scripts and requests. Show only real counters, never estimated or placeholder numbers.
 13. All operational endpoints use `operational_allowed_cidrs`, defaulting to loopback. Check the TCP peer address; never trust forwarded IP headers for authorization. This does not provide user authentication.
-14. Security events must not store request URLs, query strings or bodies. Keep event count, metadata size, detector state and adoption samples bounded. Event source IPs require restricted API access.
+14. Security events must not store request URLs, query strings or bodies. Keep event count, metadata size, detector state and adoption samples bounded. Event source IPs require restricted API access. When the event store is full, evict the oldest event of the lowest severity first so low-severity noise cannot erase high-severity evidence. Record at most one `classical_connection` event per source IP per security window; connection counters still count every connection. Keep API order newest-first.
 15. The crypto inventory distinguishes observed negotiated TLS version/key-exchange group from the signature algorithm encoded in the configured certificate. Do not claim the latter is the per-connection CertificateVerify scheme or post-quantum authentication.
 
 **Concurrency and counting**
 16. All stats, event store and inventory access goes through their mutexes. Snapshot methods return copies of maps/slices. Never return a struct that contains a mutex.
-17. Existing dashboard counters count HTTP requests; crypto inventory counts completed TLS connections. Do not conflate them.
+17. Existing dashboard counters count HTTP requests; crypto inventory counts completed TLS connections. Do not conflate them. Record each TLS connection once through `http.Server.ConnState` after its handshake completes, never from `tls.Config.VerifyConnection`, because a TLS 1.3 client can still reject the certificate after the server callback runs.
 
 **Hardening**
 18. Keep `ReadHeaderTimeout`, `IdleTimeout`, `MaxHeaderBytes`, and backend transport timeouts (dial, TLS handshake, response header).
-19. `/healthz` is process liveness; `/readyz` actively probes the configured backend path and returns generic status only. The configured path/method must be safe for repeated requests.
+19. `/__pqshield/healthz` is process liveness; `/__pqshield/readyz` actively probes the configured backend path and returns generic status only. The configured path/method must be safe for repeated requests. `/healthz` and `/readyz` are application paths and must be forwarded to the backend unchanged.
+20. Only `/__pqshield` and `/__pqshield/...` are dispatched to the `ServeMux`. Every other path goes straight to the reverse proxy unchanged, including its escaped form, so `ServeMux` canonicalisation cannot rewrite application paths or be used to reach an operational handler. Observe the raw escaped path for suspicious-pattern detection before dispatching. Tested.
 
 ## 7. Code and test rules
 
@@ -208,7 +225,7 @@ Status as of the last review of the repo. Check the code before assuming somethi
 
 4. **Request and connection analytics.** The security monitor records handshake failures separately from proxied HTTP request counters. Keep those measures distinct if adding new dashboard totals.
 
-5. **Repo polish.** Add a LICENSE (ask the owner which one), a repo description and topics, and a GitHub Actions workflow that runs `go test`, `go vet` and `gofmt -l .` on every push.
+5. **Repo polish.** The MIT `LICENSE` and the GitHub Actions workflows (format, test, race, vet, build, vulnerability/security scanning) exist. Remaining: add a repository description and topics on GitHub.
 
 6. **Stronger operator authentication.** Operational routes now have a TCP-peer CIDR allowlist, defaulting to loopback. This is network filtering, not user authentication. A separate admin listener or authenticated session/token would be a distinct future architecture change.
 

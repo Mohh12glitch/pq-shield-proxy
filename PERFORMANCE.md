@@ -92,6 +92,32 @@ a local HTTP backend. One observed run reported:
 These timings include the in-process handler and local backend round trip. They
 are one test run rather than a statistically controlled latency study.
 
+### Security monitoring overhead
+
+These benchmarks isolate the in-memory monitoring work from the proxy network
+path. Before the optimisation, each `EventStore.Record` call scanned the whole
+event slice twice while holding the store lock, `EventStore.Summary` copied and
+re-cloned every stored event, and `AlertEngine.Observe` scanned every alert
+window on every call. The changes prune only the expired front of the
+time-ordered event slice, keep severity/category counts incrementally, and scan
+alert windows at most once per alert window.
+
+Measured 2026-12-13 on Linux/amd64, Go `go1.27.5-X:nodwarf5`, AMD Ryzen 3 7320U,
+with `go test -run '^$' -bench='BenchmarkEventStore|BenchmarkAlertEngineObserveWithManyWindows' -benchtime=200x -benchmem`.
+"Before" is the Fix 6 code with severity-aware eviction; "after" adds the
+incremental pruning and counting.
+
+| Benchmark | Before | After |
+|---|---:|---:|
+| `Record` at 100,000 stored events (`Low`) | 4.58 ms/op | 701 ns/op |
+| `Record` at 100,000 stored events (`High`) | 4.64 ms/op | 635 ns/op |
+| `Summary` at 100,000 stored events | 8.43 ms/op, 11.2 MB/op | 399 ns/op, 512 B/op |
+| `AlertEngine.Observe` with 10,000 windows | 134 µs/op | 1.57 µs/op |
+
+The stored-event cap, retention expiry, severity-aware eviction, summary counts
+and newest-first API order are unchanged; only the work done per operation
+changed.
+
 ## What the tests cover
 
 - HTTP and certificate-verified HTTPS upstream proxy benchmarks.
@@ -101,6 +127,9 @@ are one test run rather than a statistically controlled latency study.
 - Request-context cancellation reaching the backend.
 - Independent handler/backend configurations exercised concurrently.
 - Enforcement and validation of the configured per-host connection limit.
+- Incremental event-store pruning, severity-aware eviction and summary counting
+  at the 100,000-event cap.
+- Alert-engine observation with 10,000 live windows.
 - Graceful shutdown waiting for an active request to finish.
 - Existing tests for large request/response bodies, backend timeout and
   unavailability, dashboard traffic statistics, and concurrent TLS clients.

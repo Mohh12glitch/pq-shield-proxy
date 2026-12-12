@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/tls"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -75,6 +76,150 @@ func TestEventStoreConcurrentRecordingIsBoundedAndUnique(t *testing.T) {
 			t.Fatalf("duplicate event id %q", event.ID)
 		}
 		ids[event.ID] = struct{}{}
+	}
+}
+
+func TestEventStoreEvictsOldestLowestSeverityFirst(t *testing.T) {
+	store := NewEventStore(4, time.Hour)
+	base := time.Now().UTC().Add(-time.Minute)
+	record := func(severity EventSeverity, offset time.Duration) SecurityEvent {
+		return store.Record(SecurityEvent{Timestamp: base.Add(offset), Category: EventUnexpectedMethod, Severity: severity})
+	}
+
+	high := record(SeverityHigh, time.Second)
+	critical := record(SeverityCritical, 2*time.Second)
+	oldLow := record(SeverityLow, 3*time.Second)
+	newLow := record(SeverityLow, 4*time.Second)
+	record(SeverityMedium, 5*time.Second) // must evict oldLow, not high or critical
+
+	items, total := store.List(10, 0)
+	if total != 4 {
+		t.Fatalf("event store is not bounded: total=%d", total)
+	}
+	ids := make(map[string]bool, len(items))
+	for _, event := range items {
+		ids[event.ID] = true
+	}
+	if !ids[high.ID] || !ids[critical.ID] || !ids[newLow.ID] {
+		t.Fatalf("low-severity eviction removed important events: %+v", items)
+	}
+	if ids[oldLow.ID] {
+		t.Fatal("the oldest low-severity event should have been evicted first")
+	}
+
+	record(SeverityMedium, 6*time.Second) // evicts newLow, still not high or critical
+	items, total = store.List(10, 0)
+	if total != 4 {
+		t.Fatalf("event store is not bounded after a second eviction: total=%d", total)
+	}
+	ids = make(map[string]bool, len(items))
+	for _, event := range items {
+		ids[event.ID] = true
+	}
+	if !ids[high.ID] || !ids[critical.ID] {
+		t.Fatalf("medium events erased high or critical evidence: %+v", items)
+	}
+	if ids[newLow.ID] {
+		t.Fatal("the remaining low-severity event should have been evicted next")
+	}
+}
+
+func TestClassicalEventDeduplicationPerSourceWindow(t *testing.T) {
+	cfg := testMonitorConfig()
+	cfg.SecurityWindow = "1m"
+	monitor := NewSecurityMonitor(cfg)
+	classical := tls.ConnectionState{HandshakeComplete: true, Version: tls.VersionTLS13, CurveID: tls.X25519}
+
+	for i := 0; i < 3; i++ {
+		monitor.RecordTLSConnection("192.0.2.10:4000", classical)
+	}
+	monitor.RecordTLSConnection("192.0.2.11:4000", classical)
+
+	if inventory := monitor.Inventory(); inventory.ClassicalConnections != 4 {
+		t.Fatalf("counters must count every connection: %+v", inventory)
+	}
+	if got := monitor.Events.Summary().ByCategory[EventClassicalConnection]; got != 2 {
+		t.Fatalf("expected one classical event per source per window, got %d", got)
+	}
+
+	// Expire one source's deduplication window; the next connection records a
+	// fresh event without changing how connections are counted.
+	monitor.mu.Lock()
+	monitor.classicalEvents["192.0.2.10"] = time.Now().Add(-time.Second)
+	monitor.mu.Unlock()
+	monitor.RecordTLSConnection("192.0.2.10:4000", classical)
+
+	if inventory := monitor.Inventory(); inventory.ClassicalConnections != 5 {
+		t.Fatalf("counters must count every connection after the window: %+v", inventory)
+	}
+	if got := monitor.Events.Summary().ByCategory[EventClassicalConnection]; got != 3 {
+		t.Fatalf("expected a new classical event after the window, got %d", got)
+	}
+}
+
+func TestClassicalEventDeduplicationStateIsBounded(t *testing.T) {
+	monitor := NewSecurityMonitor(testMonitorConfig())
+	monitor.maxSources = 2
+	classical := tls.ConnectionState{HandshakeComplete: true, Version: tls.VersionTLS13, CurveID: tls.X25519}
+	for i := 1; i <= 5; i++ {
+		monitor.RecordTLSConnection(fmt.Sprintf("192.0.2.%d:4000", i), classical)
+	}
+	monitor.mu.Lock()
+	stateSize := len(monitor.classicalEvents)
+	monitor.mu.Unlock()
+	if stateSize > 2 {
+		t.Fatalf("deduplication state exceeded its cap: %d", stateSize)
+	}
+}
+
+func TestEventStoreSummaryMatchesStoredEvents(t *testing.T) {
+	store := NewEventStore(4, time.Hour)
+	base := time.Now().UTC().Add(-time.Minute)
+	store.Record(SecurityEvent{Timestamp: base.Add(-2 * time.Hour), Category: EventTLSHandshakeFailure, Severity: SeverityLow})
+	store.Record(SecurityEvent{Timestamp: base, Category: EventUnexpectedMethod, Severity: SeverityHigh})
+	store.Record(SecurityEvent{Timestamp: base.Add(time.Second), Category: EventClassicalConnection, Severity: SeverityLow})
+	store.Record(SecurityEvent{Timestamp: base.Add(2 * time.Second), Category: EventClassicalConnection, Severity: SeverityInformational})
+	store.Record(SecurityEvent{Timestamp: base.Add(3 * time.Second), Category: EventAlert, Severity: SeverityCritical})
+	store.Record(SecurityEvent{Timestamp: base.Add(4 * time.Second), Category: EventAlert, Severity: SeverityMedium})
+
+	items, total := store.List(100, 0)
+	want := EventSummary{Total: total, BySeverity: map[EventSeverity]int{}, ByCategory: map[EventCategory]int{}}
+	for _, item := range items {
+		want.BySeverity[item.Severity]++
+		want.ByCategory[item.Category]++
+	}
+	got := store.Summary()
+	if got.Total != want.Total || len(got.BySeverity) != len(want.BySeverity) || len(got.ByCategory) != len(want.ByCategory) {
+		t.Fatalf("summary totals diverged: got %+v want %+v", got, want)
+	}
+	for severity, count := range want.BySeverity {
+		if got.BySeverity[severity] != count {
+			t.Fatalf("summary severity %q is %d, want %d", severity, got.BySeverity[severity], count)
+		}
+	}
+	for category, count := range want.ByCategory {
+		if got.ByCategory[category] != count {
+			t.Fatalf("summary category %q is %d, want %d", category, got.ByCategory[category], count)
+		}
+	}
+}
+
+func TestAlertEnginePrunesWindowsAtMostOncePerWindow(t *testing.T) {
+	engine := NewAlertEngine(time.Minute, time.Minute)
+	now := time.Now()
+	engine.Observe("stale", 1, now.Add(-10*time.Minute))
+	engine.Observe("fresh", 1, now)
+	if _, exists := engine.windows["stale"]; exists {
+		t.Fatal("stale alert window was not pruned")
+	}
+
+	// A window that becomes stale within the current pruning interval must
+	// survive until the next interval; pruning on every call is the cost this
+	// test guards against.
+	engine.windows["stale2"] = alertWindow{started: now.Add(-10 * time.Minute), count: 1, last: now.Add(-10 * time.Minute)}
+	engine.Observe("fresh2", 1, now.Add(time.Second))
+	if _, exists := engine.windows["stale2"]; !exists {
+		t.Fatal("alert windows were pruned more than once per window")
 	}
 }
 
@@ -328,13 +473,59 @@ func TestOperationalCIDRProtectsAllMonitoringRoutes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range []string{"/__pqshield/", "/__pqshield/stats", "/healthz", "/readyz", "/__pqshield/security/summary"} {
+	for _, path := range []string{"/__pqshield/", "/__pqshield/stats", "/__pqshield/healthz", "/__pqshield/readyz", "/__pqshield/security/summary"} {
 		req := operationalRequest(http.MethodGet, path)
 		req.RemoteAddr = "127.0.0.1:12345"
 		response := httptest.NewRecorder()
 		handler.ServeHTTP(response, req)
 		if response.Code != http.StatusForbidden {
 			t.Errorf("non-allowlisted source accessed %s: status %d", path, response.Code)
+		}
+	}
+}
+
+func TestOperationalEndpointsNotReachableThroughPathVariants(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer backend.Close()
+	cfg := &Config{
+		Backend:                 backend.URL,
+		Policy:                  "allow_classical",
+		AllowInsecureBackend:    true,
+		OperationalAllowedCIDRs: []string{"192.0.2.0/24"},
+	}
+	cfg.applyDefaults()
+	handler, err := newHandler(cfg, newStats())
+	if err != nil {
+		t.Fatal(err)
+	}
+	variants := []string{
+		"/__pqshield/./stats",
+		"/__pqshield/../__pqshield/stats",
+		"/__pqshield/%2e/stats",
+		"/__pqshield/%2e%2e/__pqshield/stats",
+		"/__pqshield/%2E%2E/__pqshield/stats",
+		"//__pqshield/stats",
+		"/%5f%5fpqshield/stats",
+		"/__pqshield%2fstats",
+		"/__pqshield/security/../stats",
+		"/__pqshield/security/%2e%2e/stats",
+		"/foo/../__pqshield/stats",
+		"/./__pqshield/stats",
+		"/__pqshield/..;/stats",
+		"/__pqshield/%2e%2e;/stats",
+	}
+	for _, target := range variants {
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		req.RemoteAddr = "127.0.0.1:12345"
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, req)
+		if recorder.Code == http.StatusOK {
+			t.Errorf("%s reached an operational handler from a disallowed source", target)
+		}
+		if body := recorder.Body.String(); strings.Contains(body, "total_requests") || strings.Contains(body, "observed_connections") || strings.Contains(body, "by_key_exchange_group") {
+			t.Errorf("%s returned operational data from a disallowed source", target)
 		}
 	}
 }

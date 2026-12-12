@@ -22,20 +22,38 @@ implementation.
   and permit server authentication when ExtendedKeyUsage is constrained.
 - `backend_ca_file`, when configured, adds PEM trust roots to the system CA
   pool. HTTPS hostname and certificate verification remain enabled.
-- `/healthz` is a process liveness check. `/readyz` actively sends the configured
-  GET or HEAD request to the backend, with a bounded timeout, and returns only
-  generic readiness status. The readiness route is not a passive check.
+- The `scan` subcommand is an outbound diagnostic client. It verifies the remote
+  certificate and hostname against the system trust store and reports a
+  verification failure as a finding. It never disables certificate verification.
+- `preserve_host` forwards the client's `Host` header to the backend and is off
+  by default. It changes only the header; HTTPS certificate and hostname
+  verification still uses the backend URL, so it cannot disable verification.
+- `/__pqshield/healthz` is a process liveness check. `/__pqshield/readyz`
+  actively sends the configured GET or HEAD request to the backend, with a
+  bounded timeout, and returns only generic readiness status. The readiness
+  route is not a passive check. `/healthz` and `/readyz` belong to the backend
+  application and are proxied unchanged.
 - Operational routes, including the dashboard, stats, health, readiness and
   security APIs, compare the TCP peer IP against `operational_allowed_cidrs`.
   The default permits loopback only. This is network filtering, not user
   authentication; forwarded headers are deliberately ignored for this check.
+- Only the reserved `/__pqshield` namespace is routed to the proxy's own
+  handlers. Every other request path, including dot segments, double slashes and
+  percent-encoded forms, is forwarded to the backend unchanged after
+  suspicious-path observation. The proxy does not redirect or rewrite those
+  paths, and the allowlist check is inside each operational handler.
 - Security events are retained in a concurrency-safe bounded in-memory store.
   Event metadata excludes request URLs, query strings and bodies. Source IPs
-  are included where observed, so keep the security API restricted.
+  are included where observed, so keep the security API restricted. When the
+  store is full, the oldest event of the lowest severity is evicted first.
+  Classical connection events are recorded at most once per source IP per
+  `security_window`; inventory counters still count every connection.
 - TLS inventory counts completed public TLS connections and reports negotiated
   protocol/group separately from the configured certificate's encoded
   signature algorithm. It does not claim to observe per-connection
-  CertificateVerify signatures.
+  CertificateVerify signatures. A connection is counted once, after the
+  handshake completes and a request is read; a client that rejects the
+  certificate is a failed handshake, not an observed connection.
 - Classical connections, backend errors, TLS failures, unusual methods and
   suspicious path markers are recorded as observations. An uncommon method is
   informational; pattern matching does not claim that an attacker is present.
@@ -44,6 +62,11 @@ implementation.
 - Structured logs include request method, remote address, negotiated group and
   PQ flag, but do not include request paths, query strings, bodies or backend
   URLs with paths and queries.
+- HTTP server panics and internal errors are logged with their message and stack
+  or error text, capped at 1024 bytes, so crashes remain diagnosable. TLS
+  handshake failures also log the reported error text. The HTTP server does not
+  supply request headers, bodies, URLs or query strings to this logger, and the
+  proxy does not add them.
 
 Hybrid key exchange does not itself provide post-quantum authentication.
 Certificate signature algorithms are a separate security property.
@@ -54,7 +77,8 @@ Certificate signature algorithms are a separate security property.
 - Use HTTPS for the backend unless it is on a trusted local network.
 - Configure `operational_allowed_cidrs` for the administrative and monitoring
   peer addresses, and add firewall controls where a load balancer is involved.
-- Restrict `/healthz` and `/readyz` too when probe status should be private.
+- Restrict `/__pqshield/healthz` and `/__pqshield/readyz` too when probe status
+  should be private.
 - Configure `health_check_path` to a safe endpoint. A readiness call creates a
   backend request, and the default `HEAD /` may not be supported by every app.
 - These operational endpoints have no built-in authentication; enforce network

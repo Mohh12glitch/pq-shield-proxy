@@ -5,6 +5,8 @@ services:
 
   pq-shield:
     build: .
+    # The image has no default config path, so pass the mounted file explicitly.
+    command: ["-config", "/etc/pqshield/config.json"]
     depends_on:
       - backend
     ports:
@@ -16,3 +18,7 @@ services:
       PQSHIELD_ALLOW_INSECURE_BACKEND: "true"
       PQSHIELD_OPERATIONAL_ALLOWED_CIDRS: "127.0.0.1/32,::1/128,172.16.0.0/12"
     restart: unless-stopped
+    # The image runs as UID/GID 65532. If you mount a production certificate
+    # and key here, make them readable by that UID, for example:
+    #   chown 65532:65532 ./certs/server.crt ./certs/server.key
+    #   chmod 0400 ./certs/server.crt ./certs/server.key

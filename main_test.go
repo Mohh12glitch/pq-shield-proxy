@@ -10,6 +10,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -26,6 +27,12 @@ import (
 )
 
 func startShield(t *testing.T, policy string) (*httptest.Server, *Stats) {
+	t.Helper()
+	shield, stats, _ := startShieldWithMonitor(t, policy, false)
+	return shield, stats
+}
+
+func startShieldWithMonitor(t *testing.T, policy string, enableHTTP2 bool) (*httptest.Server, *Stats, *SecurityMonitor) {
 	t.Helper()
 
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -53,9 +60,11 @@ func startShield(t *testing.T, policy string) (*httptest.Server, *Stats) {
 	shield := httptest.NewUnstartedServer(handler)
 	shield.TLS = tlsCfg
 	shield.Config.ErrorLog = securityServerLogger(monitor)
+	shield.Config.ConnState = newTLSConnectionRecorder(monitor)
+	shield.EnableHTTP2 = enableHTTP2
 	shield.StartTLS()
 	t.Cleanup(shield.Close)
-	return shield, stats
+	return shield, stats, monitor
 }
 
 func testClient(curves ...tls.CurveID) *http.Client {
@@ -109,6 +118,151 @@ func TestClassicalClientRejectedWhenPQRequired(t *testing.T) {
 		t.Fatalf("hybrid client should be accepted: %v", err)
 	}
 	resp.Body.Close()
+}
+
+func TestLoadConfigRejectsUnknownFieldsAndTrailingData(t *testing.T) {
+	writeConfig := func(t *testing.T, name, body string) string {
+		t.Helper()
+		configPath := filepath.Join(t.TempDir(), name)
+		if err := os.WriteFile(configPath, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return configPath
+	}
+
+	t.Run("unknown field names the typo", func(t *testing.T) {
+		configPath := writeConfig(t, "typo.json", `{"backend":"https://backend.example","polcy":"require_pq"}`)
+		_, err := loadConfig(configPath)
+		if err == nil {
+			t.Fatal("misspelled config field was silently ignored")
+		}
+		if !strings.Contains(err.Error(), "polcy") {
+			t.Fatalf("error does not name the bad field: %v", err)
+		}
+	})
+
+	for name, body := range map[string]string{
+		"trailing object":  `{"backend":"https://backend.example","policy":"allow_classical"} {"policy":"require_pq"}`,
+		"trailing value":   `{"backend":"https://backend.example","policy":"allow_classical"} true`,
+		"trailing garbage": `{"backend":"https://backend.example","policy":"allow_classical"} not-json`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := loadConfig(writeConfig(t, "trailing.json", body)); err == nil {
+				t.Fatal("trailing data after the config object was accepted")
+			}
+		})
+	}
+}
+
+func TestExampleConfigurationsLoad(t *testing.T) {
+	// Make the example files the only source of configuration.
+	for _, entry := range os.Environ() {
+		name, _, _ := strings.Cut(entry, "=")
+		if strings.HasPrefix(name, "PQSHIELD_") {
+			t.Setenv(name, "")
+		}
+	}
+	for _, name := range []string{"config.example.json", "config.development.example.json", "config.production.example.json"} {
+		t.Run(name, func(t *testing.T) {
+			cfg, err := loadConfig(name)
+			if err != nil {
+				t.Fatalf("example config does not load: %v", err)
+			}
+			if cfg.Backend == "" || cfg.Policy == "" {
+				t.Fatalf("example config loaded without required settings: %+v", cfg)
+			}
+		})
+	}
+}
+
+func TestObservedConnectionsOnlyCountCompletedHandshakes(t *testing.T) {
+	t.Run("client rejects the certificate", func(t *testing.T) {
+		shield, _, monitor := startShieldWithMonitor(t, "allow_classical", false)
+		client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{
+			InsecureSkipVerify: true, // Test-only: let the test verify the shield certificate itself.
+			CurvePreferences:   []tls.CurveID{tls.X25519MLKEM768},
+			VerifyPeerCertificate: func([][]byte, [][]*x509.Certificate) error {
+				return errors.New("certificate rejected by test client")
+			},
+		}}}
+		defer client.CloseIdleConnections()
+		if _, err := client.Get(shield.URL); err == nil {
+			t.Fatal("client should have rejected the shield certificate")
+		}
+		if got := monitor.Inventory().ObservedConnections; got != 0 {
+			t.Fatalf("rejected handshake was counted as an observed connection: %d", got)
+		}
+	})
+
+	for _, useHTTP2 := range []bool{false, true} {
+		name := "HTTP/1.1"
+		if useHTTP2 {
+			name = "HTTP/2"
+		}
+		t.Run(name+" reuses one connection and counts it once", func(t *testing.T) {
+			shield, _, monitor := startShieldWithMonitor(t, "allow_classical", useHTTP2)
+			client := &http.Client{Transport: &http.Transport{
+				TLSClientConfig: &tls.Config{
+					InsecureSkipVerify: true, // Test-only: trust the generated shield certificate.
+					CurvePreferences:   []tls.CurveID{tls.X25519MLKEM768},
+				},
+				ForceAttemptHTTP2: useHTTP2,
+			}}
+			defer client.CloseIdleConnections()
+			for request := 0; request < 3; request++ {
+				response, err := client.Get(shield.URL + "/")
+				if err != nil {
+					t.Fatal(err)
+				}
+				io.Copy(io.Discard, response.Body)
+				response.Body.Close()
+				if useHTTP2 && response.ProtoMajor != 2 {
+					t.Fatalf("expected HTTP/2, got %s", response.Proto)
+				}
+				if !useHTTP2 && response.ProtoMajor != 1 {
+					t.Fatalf("expected HTTP/1.1, got %s", response.Proto)
+				}
+			}
+			inventory := monitor.Inventory()
+			if inventory.ObservedConnections != 1 || inventory.HybridConnections != 1 {
+				t.Fatalf("connection inventory double-counted a reused connection: %+v", inventory)
+			}
+		})
+	}
+}
+
+func TestProxyForwardsRequestPathsUnchanged(t *testing.T) {
+	var received []string
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		received = append(received, r.RequestURI)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer backend.Close()
+	cfg := &Config{Backend: backend.URL, Policy: "allow_classical", AllowInsecureBackend: true}
+	cfg.applyDefaults()
+	handler, err := newHandler(cfg, newStats())
+	if err != nil {
+		t.Fatal(err)
+	}
+	targets := []string{
+		"/a//b",
+		"/a/../b",
+		"/a/%2e%2e/b",
+		"/a%2Fb",
+		"/caf%C3%A9?q=1",
+		"/healthz",
+		"/readyz",
+	}
+	for _, target := range targets {
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, target, nil))
+		if recorder.Code != http.StatusNoContent {
+			t.Fatalf("%s was rewritten instead of proxied: status %d", target, recorder.Code)
+		}
+	}
+	if strings.Join(received, "\n") != strings.Join(targets, "\n") {
+		t.Fatalf("backend request paths changed:\nwant %q\ngot  %q", targets, received)
+	}
 }
 
 func TestConfigValidation(t *testing.T) {
@@ -395,6 +549,151 @@ func TestHTTPSBackendCertificateVerificationRemainsEnabled(t *testing.T) {
 	}
 }
 
+func TestPreserveHostControlsUpstreamHostHeader(t *testing.T) {
+	for _, preserve := range []bool{false, true} {
+		name := "default replaces host"
+		if preserve {
+			name = "preserve_host keeps the client host"
+		}
+		t.Run(name, func(t *testing.T) {
+			var upstreamHost string
+			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				upstreamHost = r.Host
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			defer backend.Close()
+			backendAddress := strings.TrimPrefix(backend.URL, "http://")
+
+			cfg := &Config{
+				Backend:                 backend.URL,
+				Policy:                  "allow_classical",
+				AllowInsecureBackend:    true,
+				PreserveHost:            preserve,
+				OperationalAllowedCIDRs: []string{"127.0.0.1/32"},
+			}
+			cfg.applyDefaults()
+			handler, err := newHandler(cfg, newStats())
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			req := httptest.NewRequest(http.MethodGet, "http://public.example/", nil)
+			req.Host = "public.example"
+			recorder := httptest.NewRecorder()
+			handler.ServeHTTP(recorder, req)
+			if recorder.Code != http.StatusNoContent {
+				t.Fatalf("proxy request failed: %d", recorder.Code)
+			}
+			if preserve && upstreamHost != "public.example" {
+				t.Fatalf("backend did not receive the client Host: %q", upstreamHost)
+			}
+			if !preserve && upstreamHost != backendAddress {
+				t.Fatalf("backend should receive its own address by default, got %q", upstreamHost)
+			}
+		})
+	}
+}
+
+func TestPreserveHostDoesNotChangeBackendTLSVerification(t *testing.T) {
+	backend := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "backend saw host "+r.Host)
+	}))
+	defer backend.Close()
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: backend.Certificate().Raw})
+	caPath := filepath.Join(t.TempDir(), "backend-ca.pem")
+	if err := os.WriteFile(caPath, certPEM, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// The certificate is valid for the backend URL's address (127.0.0.1), not
+	// for the preserved Host. Verification must use the backend URL so this
+	// succeeds; if it used the preserved Host it would fail the hostname check.
+	handler, err := newHandler(&Config{
+		Backend:       backend.URL,
+		BackendCAFile: caPath,
+		Policy:        "allow_classical",
+		PreserveHost:  true,
+	}, newStats())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "http://public.example/", nil)
+	req.Host = "public.example"
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, req)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("trusted HTTPS backend failed with preserve_host: %d", recorder.Code)
+	}
+	if got := recorder.Body.String(); got != "backend saw host public.example" {
+		t.Fatalf("unexpected backend response: %q", got)
+	}
+
+	// Without a trusted CA the same request must still fail, proving
+	// preserve_host does not disable certificate verification.
+	untrusted, err := newHandler(&Config{
+		Backend:      backend.URL,
+		Policy:       "allow_classical",
+		PreserveHost: true,
+	}, newStats())
+	if err != nil {
+		t.Fatal(err)
+	}
+	untrustedRecorder := httptest.NewRecorder()
+	untrusted.ServeHTTP(untrustedRecorder, httptest.NewRequest(http.MethodGet, "http://public.example/", nil))
+	if untrustedRecorder.Code != http.StatusBadGateway {
+		t.Fatalf("untrusted backend certificate should fail, got %d", untrustedRecorder.Code)
+	}
+}
+
+func TestServerErrorLogKeepsDetailWithLengthLimit(t *testing.T) {
+	var logs strings.Builder
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	defer slog.SetDefault(previous)
+
+	writer := handshakeLogWriter{monitor: NewSecurityMonitor(testMonitorConfig())}
+	panicLine := "http: panic serving 127.0.0.1:4567: runtime error: boom\n\ngoroutine 42 [running]:\nmain.handler(0x1)\n\t/srv/app/main.go:99 +0x1"
+	if _, err := writer.Write([]byte(panicLine + "\n")); err != nil {
+		t.Fatal(err)
+	}
+	output := logs.String()
+	for _, want := range []string{"runtime error: boom", "main.handler", "goroutine 42"} {
+		if !strings.Contains(output, want) {
+			t.Fatalf("server error log dropped %q: %s", want, output)
+		}
+	}
+	if strings.Contains(output, "HTTP server reported an internal error") {
+		t.Fatalf("server error was replaced with the generic message: %s", output)
+	}
+
+	logs.Reset()
+	writer.Write([]byte("http: response write error: " + strings.Repeat("x", 5000) + "\n"))
+	output = logs.String()
+	if !strings.Contains(output, "truncated") {
+		t.Fatalf("long server error was not marked as truncated: %s", output)
+	}
+	if strings.Contains(output, strings.Repeat("x", 2000)) {
+		t.Fatal("long server error was logged without a length limit")
+	}
+}
+
+func TestServerErrorLogKeepsHandshakeErrorDetail(t *testing.T) {
+	var logs strings.Builder
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	defer slog.SetDefault(previous)
+
+	monitor := NewSecurityMonitor(testMonitorConfig())
+	writer := handshakeLogWriter{monitor: monitor}
+	writer.Write([]byte("http: TLS handshake error from 192.0.2.55:4321: remote error: tls: bad certificate\n"))
+	if got := monitor.Inventory().HandshakeFailures; got != 1 {
+		t.Fatalf("handshake failure was not counted: %d", got)
+	}
+	if got := logs.String(); !strings.Contains(got, "remote error: tls: bad certificate") {
+		t.Fatalf("handshake error detail was dropped: %s", got)
+	}
+}
+
 func makeTestKeyPair(t *testing.T, notBefore, notAfter time.Time) ([]byte, []byte) {
 	return makeTestKeyPairWithUsage(t, notBefore, notAfter, x509.KeyUsageDigitalSignature, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth})
 }
@@ -552,7 +851,7 @@ func TestHealthAndReadinessEndpoints(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range []string{"/healthz", "/readyz"} {
+	for _, path := range []string{"/__pqshield/healthz", "/__pqshield/readyz"} {
 		recorder := httptest.NewRecorder()
 		handler.ServeHTTP(recorder, operationalRequest(http.MethodGet, path))
 		if recorder.Code != http.StatusNoContent {
@@ -568,14 +867,46 @@ func TestHealthAndReadinessEndpoints(t *testing.T) {
 
 	backend.Close()
 	ready := httptest.NewRecorder()
-	handler.ServeHTTP(ready, operationalRequest(http.MethodGet, "/readyz"))
+	handler.ServeHTTP(ready, operationalRequest(http.MethodGet, "/__pqshield/readyz"))
 	if ready.Code != http.StatusServiceUnavailable || !strings.Contains(ready.Body.String(), "not ready") {
 		t.Fatalf("unavailable backend readiness response: %d %q", ready.Code, ready.Body.String())
 	}
 	live := httptest.NewRecorder()
-	handler.ServeHTTP(live, operationalRequest(http.MethodGet, "/healthz"))
+	handler.ServeHTTP(live, operationalRequest(http.MethodGet, "/__pqshield/healthz"))
 	if live.Code != http.StatusNoContent {
 		t.Fatalf("liveness should not depend on backend: got %d", live.Code)
+	}
+}
+
+func TestBackendHealthPathsAreForwardedNotIntercepted(t *testing.T) {
+	var paths []string
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer backend.Close()
+	cfg := &Config{Backend: backend.URL, Policy: "allow_classical", AllowInsecureBackend: true, OperationalAllowedCIDRs: []string{"127.0.0.1/32"}}
+	cfg.applyDefaults()
+	stats := newStats()
+	handler, err := newHandler(cfg, stats)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/healthz", "/readyz"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		// A source outside operational_allowed_cidrs must still reach the app.
+		req.RemoteAddr = "192.0.2.77:4444"
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, req)
+		if recorder.Code != http.StatusNoContent {
+			t.Fatalf("%s was intercepted instead of proxied: status %d", path, recorder.Code)
+		}
+	}
+	if strings.Join(paths, ",") != "/healthz,/readyz" {
+		t.Fatalf("backend did not receive the application health paths: %v", paths)
+	}
+	if got := stats.snapshot().Total; got != 2 {
+		t.Fatalf("proxied health requests were not counted as traffic: %d", got)
 	}
 }
 
@@ -603,7 +934,7 @@ func TestTrustedHTTPSBackendAndActiveProbe(t *testing.T) {
 		t.Fatal(err)
 	}
 	ready := httptest.NewRecorder()
-	handler.ServeHTTP(ready, operationalRequest(http.MethodGet, "/readyz"))
+	handler.ServeHTTP(ready, operationalRequest(http.MethodGet, "/__pqshield/readyz"))
 	if ready.Code != http.StatusNoContent {
 		t.Fatalf("trusted HTTPS readiness probe failed: %d %q", ready.Code, ready.Body.String())
 	}
@@ -729,6 +1060,7 @@ func TestEnvironmentConfigurationAndProbeValidation(t *testing.T) {
 	t.Setenv("PQSHIELD_FAILED_REQUEST_THRESHOLD", "4")
 	t.Setenv("PQSHIELD_BACKEND_MAX_CONNS_PER_HOST", "96")
 	t.Setenv("PQSHIELD_BACKEND_MAX_IDLE_CONNS_PER_HOST", "24")
+	t.Setenv("PQSHIELD_PRESERVE_HOST", "true")
 	cfg, err := loadConfig("")
 	if err != nil {
 		t.Fatal(err)
@@ -741,6 +1073,9 @@ func TestEnvironmentConfigurationAndProbeValidation(t *testing.T) {
 	}
 	if cfg.BackendMaxConnsPerHost != 96 || cfg.BackendMaxIdleConnsPerHost != 24 {
 		t.Fatalf("backend pool environment config was not applied: max=%d idle=%d", cfg.BackendMaxConnsPerHost, cfg.BackendMaxIdleConnsPerHost)
+	}
+	if !cfg.PreserveHost {
+		t.Fatal("PQSHIELD_PRESERVE_HOST was not applied")
 	}
 	for _, probePath := range []string{"https://evil.invalid/", "//evil.invalid", "/health?secret=yes", "/health#fragment"} {
 		bad := *cfg

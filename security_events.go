@@ -52,10 +52,12 @@ type EventSummary struct {
 }
 
 type EventStore struct {
-	mu        sync.Mutex
-	events    []SecurityEvent
-	maxEvents int
-	retention time.Duration
+	mu             sync.Mutex
+	events         []SecurityEvent
+	severityCounts map[EventSeverity]int
+	categoryCounts map[EventCategory]int
+	maxEvents      int
+	retention      time.Duration
 }
 
 var fallbackEventID atomic.Uint64
@@ -77,7 +79,12 @@ func NewEventStore(maxEvents int, retention time.Duration) *EventStore {
 	if retention <= 0 {
 		retention = 24 * time.Hour
 	}
-	return &EventStore{maxEvents: maxEvents, retention: retention}
+	return &EventStore{
+		maxEvents:      maxEvents,
+		retention:      retention,
+		severityCounts: make(map[EventSeverity]int),
+		categoryCounts: make(map[EventCategory]int),
+	}
 }
 
 func cloneEvent(event SecurityEvent) SecurityEvent {
@@ -105,22 +112,106 @@ func truncate(value string, maxLength int) string {
 	return value[:maxLength]
 }
 
-func (s *EventStore) pruneLocked(now time.Time) {
-	cutoff := now.Add(-s.retention)
-	oldLen := len(s.events)
-	kept := s.events[:0]
-	for _, event := range s.events {
-		if !event.Timestamp.Before(cutoff) {
-			kept = append(kept, event)
+// severityRank orders severities for eviction; higher is more important.
+func severityRank(severity EventSeverity) int {
+	switch severity {
+	case SeverityCritical:
+		return 5
+	case SeverityHigh:
+		return 4
+	case SeverityMedium:
+		return 3
+	case SeverityLow:
+		return 2
+	case SeverityInformational:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func (s *EventStore) addCountsLocked(event SecurityEvent) {
+	s.severityCounts[event.Severity]++
+	s.categoryCounts[event.Category]++
+}
+
+func (s *EventStore) removeCountsLocked(event SecurityEvent) {
+	if count := s.severityCounts[event.Severity]; count <= 1 {
+		delete(s.severityCounts, event.Severity)
+	} else {
+		s.severityCounts[event.Severity] = count - 1
+	}
+	if count := s.categoryCounts[event.Category]; count <= 1 {
+		delete(s.categoryCounts, event.Category)
+	} else {
+		s.categoryCounts[event.Category] = count - 1
+	}
+}
+
+func (s *EventStore) removeAtLocked(index int) {
+	event := s.events[index]
+	s.removeCountsLocked(event)
+	if index == 0 {
+		// The common case: the oldest event is also the lowest severity.
+		// Dropping the front of the slice is O(1) and the array is compacted
+		// naturally as append reallocates.
+		s.events[0] = SecurityEvent{}
+		s.events = s.events[1:]
+		return
+	}
+	copy(s.events[index:], s.events[index+1:])
+	last := len(s.events) - 1
+	s.events[last] = SecurityEvent{}
+	s.events = s.events[:last]
+}
+
+// evictLowestSeverityLocked removes one event: the oldest event at the lowest
+// severity present. Events are time-ordered, so the first match at that
+// severity is the oldest. This keeps a flood of low-severity events from
+// erasing high-severity evidence. The per-severity counts avoid scanning the
+// whole store just to find which severity is lowest.
+func (s *EventStore) evictLowestSeverityLocked() {
+	if len(s.events) == 0 {
+		return
+	}
+	lowest := EventSeverity("")
+	lowestRank := int(^uint(0) >> 1)
+	for severity := range s.severityCounts {
+		if rank := severityRank(severity); rank < lowestRank {
+			lowestRank = rank
+			lowest = severity
 		}
 	}
-	s.events = kept
-	clear(s.events[len(s.events):oldLen])
-	if excess := len(s.events) - s.maxEvents; excess > 0 {
-		newLen := len(s.events) - excess
-		copy(s.events, s.events[excess:])
-		clear(s.events[newLen:])
-		s.events = s.events[:newLen]
+	for index := range s.events {
+		if s.events[index].Severity != lowest {
+			continue
+		}
+		s.removeAtLocked(index)
+		return
+	}
+	// Counts always match the stored events; fall back defensively.
+	s.removeAtLocked(0)
+}
+
+// pruneExpiredLocked drops expired events from the front only. Events are kept
+// in ascending timestamp order, so no full scan is needed.
+func (s *EventStore) pruneExpiredLocked(now time.Time) {
+	cutoff := now.Add(-s.retention)
+	expired := 0
+	for expired < len(s.events) && s.events[expired].Timestamp.Before(cutoff) {
+		s.removeCountsLocked(s.events[expired])
+		s.events[expired] = SecurityEvent{}
+		expired++
+	}
+	if expired > 0 {
+		s.events = s.events[expired:]
+	}
+}
+
+func (s *EventStore) pruneLocked(now time.Time) {
+	s.pruneExpiredLocked(now)
+	for len(s.events) > s.maxEvents {
+		s.evictLowestSeverityLocked()
 	}
 }
 
@@ -141,6 +232,7 @@ func (s *EventStore) Record(event SecurityEvent) SecurityEvent {
 	s.events = append(s.events, SecurityEvent{})
 	copy(s.events[index+1:], s.events[index:])
 	s.events[index] = event
+	s.addCountsLocked(event)
 	s.pruneLocked(now)
 	return cloneEvent(event)
 }
@@ -167,11 +259,19 @@ func (s *EventStore) List(limit, offset int) ([]SecurityEvent, int) {
 }
 
 func (s *EventStore) Summary() EventSummary {
-	events, _ := s.List(s.maxEvents, 0)
-	result := EventSummary{Total: len(events), BySeverity: map[EventSeverity]int{}, ByCategory: map[EventCategory]int{}}
-	for _, event := range events {
-		result.BySeverity[event.Severity]++
-		result.ByCategory[event.Category]++
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pruneLocked(time.Now().UTC())
+	result := EventSummary{
+		Total:      len(s.events),
+		BySeverity: make(map[EventSeverity]int, len(s.severityCounts)),
+		ByCategory: make(map[EventCategory]int, len(s.categoryCounts)),
+	}
+	for severity, count := range s.severityCounts {
+		result.BySeverity[severity] = count
+	}
+	for category, count := range s.categoryCounts {
+		result.ByCategory[category] = count
 	}
 	return result
 }

@@ -5,6 +5,7 @@
   "key_file": "",
   "policy": "allow_classical",
   "allow_insecure_backend": true,
+  "preserve_host": false,
   "health_check_path": "/",
   "health_check_method": "HEAD",
   "health_check_timeout": "3s",

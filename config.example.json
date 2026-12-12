@@ -5,6 +5,7 @@
   "key_file": "",
   "policy": "allow_classical",
   "allow_insecure_backend": true,
+  "preserve_host": false,
   "backend_ca_file": "",
   "health_check_path": "/",
   "health_check_method": "HEAD",

@@ -5,6 +5,7 @@
   "key_file": "/run/secrets/pqshield.key",
   "policy": "require_pq",
   "allow_insecure_backend": false,
+  "preserve_host": false,
   "backend_ca_file": "",
   "health_check_path": "/healthz",
   "health_check_method": "HEAD",

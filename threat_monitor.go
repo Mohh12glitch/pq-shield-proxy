@@ -46,10 +46,11 @@ type alertWindow struct {
 }
 
 type AlertEngine struct {
-	mu       sync.Mutex
-	windows  map[string]alertWindow
-	cooldown time.Duration
-	window   time.Duration
+	mu        sync.Mutex
+	windows   map[string]alertWindow
+	cooldown  time.Duration
+	window    time.Duration
+	lastPrune time.Time
 }
 
 func NewAlertEngine(window, cooldown time.Duration) *AlertEngine {
@@ -65,10 +66,15 @@ func NewAlertEngine(window, cooldown time.Duration) *AlertEngine {
 func (a *AlertEngine) Observe(key string, threshold int, now time.Time) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	for existing, item := range a.windows {
-		if now.Sub(item.started) > 2*a.window && now.Sub(item.last) > a.cooldown {
-			delete(a.windows, existing)
+	// Stale-window cleanup is O(number of sources). Do it at most once per
+	// window instead of on every observation.
+	if a.lastPrune.IsZero() || now.Sub(a.lastPrune) >= a.window {
+		for existing, item := range a.windows {
+			if now.Sub(item.started) > 2*a.window && now.Sub(item.last) > a.cooldown {
+				delete(a.windows, existing)
+			}
 		}
+		a.lastPrune = now
 	}
 	if _, exists := a.windows[key]; !exists && len(a.windows) >= 10000 {
 		oldestKey := ""
@@ -123,6 +129,7 @@ type SecurityMonitor struct {
 	backendUnavailable      bool
 	sources                 map[string]sourceRate
 	expectedRejects         map[string]time.Time
+	classicalEvents         map[string]time.Time
 }
 
 func NewSecurityMonitor(cfg *Config) *SecurityMonitor {
@@ -149,6 +156,7 @@ func NewSecurityMonitor(cfg *Config) *SecurityMonitor {
 		},
 		sources:         make(map[string]sourceRate),
 		expectedRejects: make(map[string]time.Time),
+		classicalEvents: make(map[string]time.Time),
 	}
 }
 
@@ -189,6 +197,50 @@ func (m *SecurityMonitor) SetCertificateSignature(name string) {
 	m.mu.Unlock()
 }
 
+// tlsConnectionRecorder counts a TLS connection once, after the handshake has
+// completed and the server has read a request. tls.Config.VerifyConnection runs
+// before a TLS 1.3 client has validated the certificate, so recording there
+// would count clients that reject the certificate as successful PQ connections.
+type tlsConnectionRecorder struct {
+	monitor *SecurityMonitor
+	mu      sync.Mutex
+	seen    map[net.Conn]struct{}
+}
+
+func newTLSConnectionRecorder(monitor *SecurityMonitor) func(net.Conn, http.ConnState) {
+	if monitor == nil {
+		return nil
+	}
+	recorder := &tlsConnectionRecorder{monitor: monitor, seen: make(map[net.Conn]struct{})}
+	return recorder.record
+}
+
+func (r *tlsConnectionRecorder) record(conn net.Conn, state http.ConnState) {
+	switch state {
+	case http.StateActive:
+		tlsConn, ok := conn.(*tls.Conn)
+		if !ok {
+			return
+		}
+		handshake := tlsConn.ConnectionState()
+		if !handshake.HandshakeComplete {
+			return
+		}
+		r.mu.Lock()
+		if _, recorded := r.seen[conn]; recorded {
+			r.mu.Unlock()
+			return
+		}
+		r.seen[conn] = struct{}{}
+		r.mu.Unlock()
+		r.monitor.RecordTLSConnection(conn.RemoteAddr().String(), handshake)
+	case http.StateHijacked, http.StateClosed:
+		r.mu.Lock()
+		delete(r.seen, conn)
+		r.mu.Unlock()
+	}
+}
+
 func (m *SecurityMonitor) RecordTLSConnection(remoteAddr string, state tls.ConnectionState) {
 	group := state.CurveID.String()
 	if group == "" {
@@ -222,9 +274,47 @@ func (m *SecurityMonitor) RecordTLSConnection(remoteAddr string, state tls.Conne
 	m.mu.Unlock()
 	if !pq {
 		ip := sourceIP(remoteAddr)
-		m.Events.Record(SecurityEvent{Category: EventClassicalConnection, Severity: SeverityLow, SourceIP: ip, Description: "A completed TLS connection used classical key exchange.", Metadata: map[string]string{"tls_version": version, "key_exchange_group": group}})
+		// One classical event per source per window. The inventory counters
+		// above still count every connection; this limits only event noise so
+		// an attacker cannot flush important events with repeated connections.
+		key := ip
+		if key == "" {
+			key = remoteAddr
+		}
+		if m.shouldRecordClassicalEvent(key, time.Now().UTC()) {
+			m.Events.Record(SecurityEvent{Category: EventClassicalConnection, Severity: SeverityLow, SourceIP: ip, Description: "A completed TLS connection used classical key exchange.", Metadata: map[string]string{"tls_version": version, "key_exchange_group": group}})
+		}
 		m.maybeAlert("classical:"+ip, m.classicalThreshold, ip, "Classical-only connection alert", map[string]string{"key_exchange_group": group})
 	}
+}
+
+// shouldRecordClassicalEvent reports whether a classical connection from key
+// should be stored as an event, and remembers it for one security window.
+func (m *SecurityMonitor) shouldRecordClassicalEvent(key string, now time.Time) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if until, seen := m.classicalEvents[key]; seen && now.Before(until) {
+		return false
+	}
+	if len(m.classicalEvents) >= m.maxSources {
+		for existing, until := range m.classicalEvents {
+			if !now.Before(until) {
+				delete(m.classicalEvents, existing)
+			}
+		}
+	}
+	if len(m.classicalEvents) >= m.maxSources {
+		var oldestKey string
+		var oldestExpiry time.Time
+		for existing, until := range m.classicalEvents {
+			if oldestKey == "" || until.Before(oldestExpiry) {
+				oldestKey, oldestExpiry = existing, until
+			}
+		}
+		delete(m.classicalEvents, oldestKey)
+	}
+	m.classicalEvents[key] = now.Add(m.window)
+	return true
 }
 
 func (m *SecurityMonitor) MarkPolicyRejection(remoteAddr string, groups []tls.CurveID) {

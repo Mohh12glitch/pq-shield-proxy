@@ -501,3 +501,58 @@ func BenchmarkTLS13Handshake(b *testing.B) {
 		})
 	}
 }
+
+// seedEventStore fills a store without going through Record, so benchmark
+// setup does not dominate the measured operation.
+func seedEventStore(maxEvents int, severity EventSeverity) *EventStore {
+	store := NewEventStore(maxEvents, 24*time.Hour)
+	base := time.Now().Add(-time.Duration(maxEvents) * time.Millisecond)
+	for i := 0; i < maxEvents; i++ {
+		event := SecurityEvent{
+			ID:        strconv.Itoa(i),
+			Timestamp: base.Add(time.Duration(i) * time.Millisecond),
+			Category:  EventClassicalConnection,
+			Severity:  severity,
+		}
+		store.events = append(store.events, event)
+		store.addCountsLocked(event)
+	}
+	return store
+}
+
+func BenchmarkEventStoreRecordAtCapacity(b *testing.B) {
+	const maxEvents = 100000
+	for _, severity := range []EventSeverity{SeverityLow, SeverityHigh} {
+		b.Run(string(severity), func(b *testing.B) {
+			store := seedEventStore(maxEvents, severity)
+			event := SecurityEvent{Category: EventClassicalConnection, Severity: severity}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				store.Record(event)
+			}
+		})
+	}
+}
+
+func BenchmarkEventStoreSummaryAtCapacity(b *testing.B) {
+	store := seedEventStore(100000, SeverityLow)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = store.Summary()
+	}
+}
+
+func BenchmarkAlertEngineObserveWithManyWindows(b *testing.B) {
+	engine := NewAlertEngine(time.Minute, time.Minute)
+	now := time.Now()
+	for i := 0; i < 10000; i++ {
+		engine.windows[strconv.Itoa(i)] = alertWindow{started: now, last: now, count: 1}
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		engine.Observe("hot", 1, now)
+	}
+}
