@@ -1061,6 +1061,9 @@ func TestEnvironmentConfigurationAndProbeValidation(t *testing.T) {
 	t.Setenv("PQSHIELD_BACKEND_MAX_CONNS_PER_HOST", "96")
 	t.Setenv("PQSHIELD_BACKEND_MAX_IDLE_CONNS_PER_HOST", "24")
 	t.Setenv("PQSHIELD_PRESERVE_HOST", "true")
+	t.Setenv("PQSHIELD_RATE_LIMIT_REQUESTS", "30")
+	t.Setenv("PQSHIELD_RATE_LIMIT_WINDOW", "15s")
+	t.Setenv("PQSHIELD_MAX_CONCURRENT_CONNECTIONS_PER_IP", "4")
 	cfg, err := loadConfig("")
 	if err != nil {
 		t.Fatal(err)
@@ -1077,6 +1080,9 @@ func TestEnvironmentConfigurationAndProbeValidation(t *testing.T) {
 	if !cfg.PreserveHost {
 		t.Fatal("PQSHIELD_PRESERVE_HOST was not applied")
 	}
+	if cfg.RateLimitRequests != 30 || cfg.RateLimitWindow != "15s" || cfg.MaxConcurrentConnectionsPerIP != 4 {
+		t.Fatalf("inbound limit environment settings were not applied: requests=%d window=%s connections=%d", cfg.RateLimitRequests, cfg.RateLimitWindow, cfg.MaxConcurrentConnectionsPerIP)
+	}
 	for _, probePath := range []string{"https://evil.invalid/", "//evil.invalid", "/health?secret=yes", "/health#fragment"} {
 		bad := *cfg
 		bad.HealthCheckPath = probePath
@@ -1088,5 +1094,164 @@ func TestEnvironmentConfigurationAndProbeValidation(t *testing.T) {
 	badCIDR.OperationalAllowedCIDRs = []string{"not-a-cidr"}
 	if err := badCIDR.validate(); err == nil {
 		t.Fatal("accepted invalid operational CIDR")
+	}
+}
+
+func TestAdminListenConfiguration(t *testing.T) {
+	cfg := &Config{}
+	cfg.applyDefaults()
+	if cfg.AdminListen != "" {
+		t.Fatalf("admin_listen default must disable the admin listener, got %q", cfg.AdminListen)
+	}
+
+	t.Setenv("PQSHIELD_ADMIN_LISTEN", "127.0.0.1:9444")
+	loaded, err := loadConfig("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.AdminListen != "127.0.0.1:9444" {
+		t.Fatalf("admin_listen environment override was not applied: %q", loaded.AdminListen)
+	}
+}
+
+func TestSeparateAdminListenerKeepsOperationalRoutesOffPublicListener(t *testing.T) {
+	cfg := &Config{Backend: "http://127.0.0.1:1", AllowInsecureBackend: true, AdminListen: "127.0.0.1:0"}
+	cfg.applyDefaults()
+	stats := newStats()
+	monitor := NewSecurityMonitor(cfg)
+	publicHandler, adminHandler, _, err := newHandlers(cfg, stats, monitor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if adminHandler == nil {
+		t.Fatal("admin handler was not created when admin_listen is set")
+	}
+
+	serve := func(handler http.Handler, path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "https://example.test"+path, nil)
+		req.RemoteAddr = "127.0.0.1:12345"
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, req)
+		return recorder
+	}
+	for _, path := range []string{"/__pqshield/", "/__pqshield/stats", "/__pqshield/healthz", "/__pqshield/readyz", "/__pqshield/metrics", "/__pqshield/security/summary"} {
+		resp := serve(publicHandler, path)
+		if resp.Code != http.StatusNotFound {
+			t.Errorf("public route %s status = %d, want 404", path, resp.Code)
+		}
+	}
+	if response := serve(publicHandler, "/ordinary"); response.Code != http.StatusBadGateway {
+		t.Fatalf("public application route was not sent to the backend proxy: status=%d", response.Code)
+	}
+
+	for _, path := range []string{"/__pqshield/", "/__pqshield/stats", "/__pqshield/healthz", "/__pqshield/readyz", "/__pqshield/metrics", "/__pqshield/security/summary"} {
+		resp := serve(adminHandler, path)
+		if resp.Code == http.StatusNotFound || resp.Code == http.StatusBadGateway {
+			t.Errorf("admin route %s was not served: status %d", path, resp.Code)
+		}
+	}
+	if response := serve(adminHandler, "/ordinary"); response.Code != http.StatusNotFound {
+		t.Fatalf("admin listener served non-operational path with status %d", response.Code)
+	}
+	deniedRequest := httptest.NewRequest(http.MethodGet, "https://example.test/__pqshield/stats", nil)
+	deniedRequest.RemoteAddr = "192.0.2.10:12345"
+	deniedResponse := httptest.NewRecorder()
+	adminHandler.ServeHTTP(deniedResponse, deniedRequest)
+	if deniedResponse.Code != http.StatusForbidden {
+		t.Fatalf("admin CIDR check status = %d, want 403", deniedResponse.Code)
+	}
+}
+
+func TestAdminServerUsesTLS13CertificateWithoutPublicConnectionRecorder(t *testing.T) {
+	cfg := &Config{Backend: "http://127.0.0.1:1", AllowInsecureBackend: true, AdminListen: "127.0.0.1:0"}
+	cfg.applyDefaults()
+	monitor := NewSecurityMonitor(cfg)
+	publicHandler, adminHandler, limiter, err := newHandlers(cfg, newStats(), monitor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tlsConfig, err := newTLSConfigWithMonitor(cfg, monitor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	public := newHTTPServer(":8443", publicHandler, tlsConfig, monitor, limiter, true)
+	admin := newHTTPServer(":9443", adminHandler, tlsConfig, monitor, nil, false)
+	if public.ConnState == nil {
+		t.Fatal("public server must record completed TLS connections")
+	}
+	if admin.ConnState != nil {
+		t.Fatal("admin TLS connections must not enter public connection counters")
+	}
+	if admin.TLSConfig != tlsConfig || admin.TLSConfig.MinVersion != tls.VersionTLS13 {
+		t.Fatal("admin server must reuse the listener certificate and require TLS 1.3")
+	}
+
+	server := httptest.NewUnstartedServer(adminHandler)
+	server.TLS = tlsConfig
+	server.Config.ConnState = admin.ConnState
+	server.StartTLS()
+	defer server.Close()
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{
+		InsecureSkipVerify: true, // Test-only: trust the generated development certificate.
+		MinVersion:         tls.VersionTLS13,
+		MaxVersion:         tls.VersionTLS13,
+	}}}
+	response, err := client.Get(server.URL + "/__pqshield/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if response.StatusCode != http.StatusNoContent || response.TLS == nil || response.TLS.Version != tls.VersionTLS13 {
+		t.Fatalf("admin listener did not serve over TLS 1.3: status=%d tls=%v", response.StatusCode, response.TLS)
+	}
+	if got := monitor.Inventory().ObservedConnections; got != 0 {
+		t.Fatalf("admin TLS connection entered public inventory: %d", got)
+	}
+	oldTLSClient := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{
+		InsecureSkipVerify: true, // Test-only: the handshake should fail before certificate validation.
+		MinVersion:         tls.VersionTLS12,
+		MaxVersion:         tls.VersionTLS12,
+	}}}
+	if _, err := oldTLSClient.Get(server.URL + "/__pqshield/healthz"); err == nil {
+		t.Fatal("admin listener accepted TLS 1.2")
+	}
+}
+
+func TestPrometheusMetricsAreCIDRProtectedAndHaveNoLabels(t *testing.T) {
+	stats := newStats()
+	stats.record("X25519MLKEM768", true)
+	monitor := NewSecurityMonitor(&Config{})
+	monitor.RecordTLSConnection("192.0.2.99:4567", tls.ConnectionState{Version: tls.VersionTLS13, CurveID: tls.X25519MLKEM768})
+	handler := metricsHandler(stats, monitor, operationalPrefixes([]string{"127.0.0.1/32"}))
+	request := httptest.NewRequest(http.MethodGet, "https://example.test/__pqshield/metrics", nil)
+	request.RemoteAddr = "127.0.0.1:12345"
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("metrics status = %d, want 200", response.Code)
+	}
+	if got := response.Header().Get("Content-Type"); got != "text/plain; version=0.0.4; charset=utf-8" {
+		t.Fatalf("metrics content type = %q", got)
+	}
+	body := response.Body.String()
+	for _, want := range []string{
+		"# TYPE pq_shield_http_requests_total counter",
+		"pq_shield_http_requests_total 1",
+		"pq_shield_hybrid_tls_connections_total 1",
+		"pq_shield_backend_up 0",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("metrics response missing %q", want)
+		}
+	}
+	if strings.Contains(body, "{") || strings.Contains(body, "192.0.2.99") || strings.Contains(body, "example.test") {
+		t.Fatal("metrics included labels or request source/URL data")
+	}
+
+	request.RemoteAddr = "192.0.2.1:12345"
+	denied := httptest.NewRecorder()
+	handler.ServeHTTP(denied, request)
+	if denied.Code != http.StatusForbidden {
+		t.Fatalf("metrics CIDR check status = %d, want 403", denied.Code)
 	}
 }

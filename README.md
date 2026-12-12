@@ -19,6 +19,32 @@ Hybrid key exchange does not make the server certificate or its signature
 post-quantum. Certificates and signatures remain classical. HTTP backends are
 disabled unless explicitly opted into, for example for a trusted local network.
 
+## Quick start
+
+“Harvest now, decrypt later” describes an attacker recording encrypted traffic
+today in hopes of decrypting it with a future quantum computer. PQ Shield
+prefers hybrid X25519 and ML-KEM key exchange to protect the client-to-proxy
+session against that risk when the client supports it. Certificates and
+signatures remain classical.
+
+```text
+Browser -- TLS 1.3, hybrid key exchange --> PQ Shield -- HTTP or HTTPS --> Legacy backend
+```
+
+Run these three commands in separate terminals as needed:
+
+```sh
+python3 -m http.server 5000
+```
+
+```sh
+go run . -config config.development.example.json
+```
+
+```sh
+curl -k --curves X25519MLKEM768 https://localhost:8443/
+```
+
 ## Requirements
 
 - Go 1.27.5 or newer for local builds (`go.mod` pins the toolchain; CI and Docker use `GOTOOLCHAIN=local`).
@@ -71,6 +97,7 @@ environment variable names are:
 | Variable | Config field |
 |---|---|
 | `PQSHIELD_LISTEN` | `listen` |
+| `PQSHIELD_ADMIN_LISTEN` | `admin_listen` |
 | `PQSHIELD_BACKEND` | `backend` |
 | `PQSHIELD_CERT_FILE` | `cert_file` |
 | `PQSHIELD_KEY_FILE` | `key_file` |
@@ -84,6 +111,9 @@ environment variable names are:
 | `PQSHIELD_BACKEND_RESPONSE_HEADER_TIMEOUT` | `backend_response_header_timeout` |
 | `PQSHIELD_BACKEND_MAX_CONNS_PER_HOST` | `backend_max_conns_per_host` |
 | `PQSHIELD_BACKEND_MAX_IDLE_CONNS_PER_HOST` | `backend_max_idle_conns_per_host` |
+| `PQSHIELD_RATE_LIMIT_REQUESTS` | `rate_limit_requests` |
+| `PQSHIELD_RATE_LIMIT_WINDOW` | `rate_limit_window` |
+| `PQSHIELD_MAX_CONCURRENT_CONNECTIONS_PER_IP` | `max_concurrent_connections_per_ip` |
 | `PQSHIELD_OPERATIONAL_ALLOWED_CIDRS` | `operational_allowed_cidrs` (comma-separated CIDRs) |
 | `PQSHIELD_SECURITY_EVENT_RETENTION` | `security_event_retention` |
 | `PQSHIELD_SECURITY_EVENT_MAX` | `security_event_max` |
@@ -104,6 +134,15 @@ connections retained per host. Configure `backend_max_conns_per_host` and
 `backend_max_idle_conns_per_host` to match the backend's capacity; idle
 connections may not exceed the active connection cap.
 
+Optional inbound limits are disabled by default. Set `rate_limit_requests` to
+allow that many requests per source IP during each `rate_limit_window` (default
+`1m`), and set `max_concurrent_connections_per_ip` to cap simultaneous public
+TCP connections from one source IP. Exceeding either limit returns HTTP 429.
+The limits use the TCP peer address, not forwarded headers. Their state is
+bounded to 65,536 source entries and 65,536 tracked connections; new sources
+are refused with 429 while the table is full and no expired rate state can be
+pruned.
+
 ## TLS certificates and backend setup
 
 Set `cert_file` and `key_file` together for the public listener. PQ Shield
@@ -117,6 +156,21 @@ a private CA, put the CA certificate in a PEM file and set `backend_ca_file`.
 The configured CA supplements the system trust pool. The proxy still verifies
 the hostname and certificate chain. Never use `allow_insecure_backend` to
 ignore HTTPS certificate errors; that option only permits a plain HTTP URL.
+
+## Separate admin listener
+
+By default, operational routes remain on the public listener. Set
+`admin_listen` (or `PQSHIELD_ADMIN_LISTEN`) to an address such as
+`127.0.0.1:9444` to serve the dashboard, stats, health checks and security APIs
+only on a second listener. The admin listener requires TLS 1.3 and reuses the
+same certificate and key as the public listener. The
+`operational_allowed_cidrs` TCP peer check applies on both listeners. Admin
+connections are not included in the public TLS connection inventory. Leave
+`admin_listen` empty to keep the existing single-listener behavior.
+
+When a separate admin listener is enabled, the public listener returns 404 for
+reserved `/__pqshield` routes. Open the dashboard and API on the admin address,
+for example `https://127.0.0.1:9444/__pqshield/`.
 
 The production example uses `require_pq`, HTTPS to the backend and mounted
 listener certificate paths. Replace the example backend name and provide the
@@ -193,8 +247,19 @@ system CA certificates for verified HTTPS upstreams.
 - `/__pqshield/readyz` — active readiness check; sends the configured GET or
   HEAD request to the backend and returns 204 for a 2xx backend response,
   otherwise 503.
+- `/__pqshield/metrics` — Prometheus text metrics for request, TLS, backend and
+  retained-event counters. It uses the operational CIDR check and emits no
+  source IP or URL labels.
 - `/__pqshield/security/summary` — threat counters and event category/severity
   totals.
+
+### Screenshots
+
+Dashboard screenshot: pending maintainer capture; save as
+`docs/screenshots/dashboard.png` and add it here.
+
+Browser hybrid-key-exchange test screenshot: pending maintainer capture; save
+as `docs/screenshots/browser-hybrid-kex.png` and add it here.
 - `/__pqshield/security/event-stats` — event totals and monitoring counters.
 - `/__pqshield/security/events?limit=50&offset=0` — recent events, newest first
   (`limit` 1–200; `offset` 0–1,000,000).
@@ -292,7 +357,8 @@ integration tests, the race detector, `go vet`, a binary build, `govulncheck`,
 
 - TLS authentication still uses classical certificates and signatures.
 - Statistics are in-memory and reset when the process restarts.
-- Dashboard and health routes have no built-in authentication or rate limiting.
+- Dashboard and health routes have no built-in user authentication. Optional
+  per-IP request and concurrent-connection limits are disabled by default.
 - The operational CIDR allowlist is network access control, not user
   authentication. Configure it for the peer address visible to the proxy; do
   not trust forwarded IP headers for this decision.

@@ -1,5 +1,6 @@
 {
   "listen": ":8443",
+  "admin_listen": "",
   "backend": "https://backend.example.internal",
   "cert_file": "/run/secrets/pqshield.crt",
   "key_file": "/run/secrets/pqshield.key",
@@ -13,6 +14,9 @@
   "backend_response_header_timeout": "30s",
   "backend_max_conns_per_host": 256,
   "backend_max_idle_conns_per_host": 32,
+  "rate_limit_requests": 0,
+  "rate_limit_window": "1m",
+  "max_concurrent_connections_per_ip": 0,
   "operational_allowed_cidrs": ["127.0.0.1/32", "::1/128"],
   "security_event_retention": "24h",
   "security_event_max": 10000,

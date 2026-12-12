@@ -14,3 +14,7 @@ One line per item from `pq-shield-opencode-prompt.md`. Commits are made by the o
 | Fix 8: server errors and panics are swallowed | done (uncommitted) | — | `go test -run TestServerErrorLog ./...` |
 | Improvement 1: repo cleanup | done (uncommitted) | — | `test -f LICENSE && test ! -e FULL_REPORT.md && go test -run TestExampleConfigurationsLoad ./...` |
 | Improvement 2: scan command | done (uncommitted) | — | `go test -run 'TestScan|TestNormalizeScanTarget' ./...` or `go run . scan --json example.com` |
+| Improvement 5: separate admin address | done (uncommitted) | — | `go test -run 'TestAdminListenConfiguration|TestSeparateAdminListenerKeepsOperationalRoutesOffPublicListener|TestAdminServerUsesTLS13CertificateWithoutPublicConnectionRecorder' ./...` |
+| Improvement 6: per-IP rate and connection limits | done (uncommitted) | — | `go test -run 'TestIPLimiter|TestPerIPLimitsDefaultOffAndValidateBounds|TestPublicHandlerReturns429' ./...` |
+| Improvement 7: Prometheus metrics | done (uncommitted) | — | `go test -run TestPrometheusMetricsAreCIDRProtectedAndHaveNoLabels ./...` |
+| Improvement 8: first-visit README | done (uncommitted) | — | Review the README quick start, harvest-now/decrypt-later explanation, diagram, and screenshot placeholders. |

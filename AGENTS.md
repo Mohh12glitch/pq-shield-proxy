@@ -38,6 +38,8 @@ Style rules:
 | `threat_monitor.go` | TLS inventory, threat detectors, alert thresholds/cooldowns (windows pruned at most once per window) and connection tracking |
 | `security_http.go` | CIDR authorization and JSON security APIs |
 | `security_log.go` | Structured recording of HTTP server TLS handshake failures, panics and internal errors with a length-capped detail |
+| `request_limiter.go` | Bounded per-IP request-window and concurrent public connection limits |
+| `metrics.go` | CIDR-protected Prometheus text metrics without request-specific labels |
 | `scan.go` | Outbound `scan` subcommand: TLS version, key-exchange group, hybrid detection and certificate details |
 | `main_test.go`, `security_test.go` | Proxy/TLS integration tests and event, alert, API and inventory tests |
 | `performance_test.go` | Proxy throughput, TLS handshake and security-monitoring benchmarks |
@@ -61,6 +63,7 @@ Style rules:
 ```json
 {
   "listen": ":8443",
+  "admin_listen": "",
   "backend": "http://127.0.0.1:5000",
   "cert_file": "",
   "key_file": "",
@@ -74,6 +77,9 @@ Style rules:
   "backend_response_header_timeout": "30s",
   "backend_max_conns_per_host": 256,
   "backend_max_idle_conns_per_host": 32,
+  "rate_limit_requests": 0,
+  "rate_limit_window": "1m",
+  "max_concurrent_connections_per_ip": 0,
   "operational_allowed_cidrs": ["127.0.0.1/32", "::1/128"],
   "security_event_retention": "24h",
   "security_event_max": 2000,
@@ -121,6 +127,7 @@ To test `require_pq`, copy the example config to a new file, change `policy`, an
 | Field | Meaning | Default |
 | --- | --- | --- |
 | `listen` | Public TLS listener address | `:8443` |
+| `admin_listen` | Optional TLS listener for dashboard, stats, health and security APIs. Empty keeps them on the public listener. | empty |
 | `backend` | Absolute `http://` or `https://` URL | `https://127.0.0.1:5000` |
 | `cert_file`, `key_file` | Listener certificate and key. Set both or neither. Neither gives a self-signed dev certificate (30 days, `localhost`, `127.0.0.1`, `::1`) | empty |
 | `policy` | `allow_classical` or `require_pq` | `allow_classical` |
@@ -133,7 +140,10 @@ To test `require_pq`, copy the example config to a new file, change `policy`, an
 | `backend_response_header_timeout` | Maximum wait for upstream response headers, maximum 5 minutes | `30s` |
 | `backend_max_conns_per_host` | Maximum active upstream connections per host, 1–100000 | `256` |
 | `backend_max_idle_conns_per_host` | Maximum retained idle upstream connections per host; 1–`backend_max_conns_per_host` | `32` |
-| `operational_allowed_cidrs` | Peer IP ranges allowed to access dashboard, stats, health and security APIs | loopback only |
+| `rate_limit_requests` | Maximum requests from one source IP per `rate_limit_window`; 0 disables the limit | `0` |
+| `rate_limit_window` | Fixed window for the per-IP request limit, maximum one hour | `1m` |
+| `max_concurrent_connections_per_ip` | Maximum active public TCP connections from one source IP; 0 disables the limit | `0` |
+| `operational_allowed_cidrs` | Peer IP ranges allowed to access dashboard, stats, health, metrics and security APIs | loopback only |
 | `security_event_retention` | Event age limit, maximum 30 days | `24h` |
 | `security_event_max` | Maximum retained events, 1–100000 | `2000` |
 | `security_window` | Threshold counting window, maximum one hour | `1m` |
@@ -180,6 +190,9 @@ Each of these is deliberate and, where noted, covered by a test. If a task requi
 18. Keep `ReadHeaderTimeout`, `IdleTimeout`, `MaxHeaderBytes`, and backend transport timeouts (dial, TLS handshake, response header).
 19. `/__pqshield/healthz` is process liveness; `/__pqshield/readyz` actively probes the configured backend path and returns generic status only. The configured path/method must be safe for repeated requests. `/healthz` and `/readyz` are application paths and must be forwarded to the backend unchanged.
 20. Only `/__pqshield` and `/__pqshield/...` are dispatched to the `ServeMux`. Every other path goes straight to the reverse proxy unchanged, including its escaped form, so `ServeMux` canonicalisation cannot rewrite application paths or be used to reach an operational handler. Observe the raw escaped path for suspicious-pattern detection before dispatching. Tested.
+21. When `admin_listen` is set, operational routes are available only on that TLS 1.3 listener. It uses the configured listener certificate, keeps the TCP-peer CIDR check, and does not record admin TLS connections in the public connection inventory. With an empty value, operational routes stay on the public listener as before.
+22. Per-IP request and concurrent TCP connection limits are disabled by default. Their tracking tables are bounded; requests or connections receive 429 when a limit is exceeded or new state cannot be stored. Do not key these controls from forwarded IP headers.
+23. `/__pqshield/metrics` uses Prometheus text format, allows GET and HEAD only, and uses the same TCP-peer CIDR check as other operational routes. It must not expose source IPs or URLs in labels.
 
 ## 7. Code and test rules
 
@@ -227,9 +240,9 @@ Status as of the last review of the repo. Check the code before assuming somethi
 
 5. **Repo polish.** The MIT `LICENSE` and the GitHub Actions workflows (format, test, race, vet, build, vulnerability/security scanning) exist. Remaining: add a repository description and topics on GitHub.
 
-6. **Stronger operator authentication.** Operational routes now have a TCP-peer CIDR allowlist, defaulting to loopback. This is network filtering, not user authentication. A separate admin listener or authenticated session/token would be a distinct future architecture change.
+6. **Stronger operator authentication.** Operational routes have a TCP-peer CIDR allowlist, defaulting to loopback, and can run on a separate TLS admin listener. These controls provide network filtering, not user authentication; an authenticated session or token remains a future architecture change.
 
-**Known limitations to keep documenting honestly:** certificates are classical, counters live in memory and reset on restart, the dashboard is an operational metric and not an audit log, and there is no rate limiting.
+**Known limitations to keep documenting honestly:** certificates are classical, counters live in memory and reset on restart, the dashboard is an operational metric and not an audit log, and the optional in-process per-IP limits are disabled by default and do not provide distributed rate limiting.
 
 ## 10. Git etiquette
 

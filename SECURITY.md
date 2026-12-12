@@ -37,6 +37,13 @@ implementation.
   security APIs, compare the TCP peer IP against `operational_allowed_cidrs`.
   The default permits loopback only. This is network filtering, not user
   authentication; forwarded headers are deliberately ignored for this check.
+- If `admin_listen` is configured, those routes are served only on its separate
+  TLS 1.3 listener, using the same certificate as the public listener. The
+  CIDR check still applies, and admin TLS connections do not enter the public
+  connection inventory. Without it, the existing public listener serves them.
+- `/__pqshield/metrics` is subject to the same TCP-peer CIDR and method checks.
+  Metric names have no labels containing source addresses, URLs, or other
+  request-specific values.
 - Only the reserved `/__pqshield` namespace is routed to the proxy's own
   handlers. Every other request path, including dot segments, double slashes and
   percent-encoded forms, is forwarded to the backend unchanged after
@@ -86,6 +93,10 @@ Certificate signature algorithms are a separate security property.
 - Request bodies and full request duration are not capped, so deployments
   exposed to untrusted clients should enforce appropriate upload, rate, and
   connection limits at a trusted edge.
+- Optional per-IP request and concurrent TCP connection limits can add an
+  in-process cap. They are disabled by default, use the TCP peer address, and
+  return HTTP 429 when exceeded. Their state is bounded; this is not a
+  replacement for edge filtering or distributed rate limiting.
 - Use `require_pq` only when all intended clients support the hybrid group.
 - Keep Go and the host operating system patched.
 - Treat the built-in dashboard counters as operational metrics, not an audit log.

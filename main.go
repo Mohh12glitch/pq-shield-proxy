@@ -44,30 +44,34 @@ var dashboardHTML []byte
 
 // Config is loaded from a JSON file (see config.example.json).
 type Config struct {
-	Listen                       string   `json:"listen"`
-	Backend                      string   `json:"backend"`
-	CertFile                     string   `json:"cert_file"`
-	KeyFile                      string   `json:"key_file"`
-	Policy                       string   `json:"policy"`
-	AllowInsecureBackend         bool     `json:"allow_insecure_backend"`
-	PreserveHost                 bool     `json:"preserve_host"`
-	BackendCAFile                string   `json:"backend_ca_file"`
-	HealthCheckPath              string   `json:"health_check_path"`
-	HealthCheckMethod            string   `json:"health_check_method"`
-	HealthCheckTimeout           string   `json:"health_check_timeout"`
-	BackendResponseHeaderTimeout string   `json:"backend_response_header_timeout"`
-	BackendMaxConnsPerHost       int      `json:"backend_max_conns_per_host"`
-	BackendMaxIdleConnsPerHost   int      `json:"backend_max_idle_conns_per_host"`
-	OperationalAllowedCIDRs      []string `json:"operational_allowed_cidrs"`
-	SecurityEventRetention       string   `json:"security_event_retention"`
-	SecurityEventMax             int      `json:"security_event_max"`
-	SecurityWindow               string   `json:"security_window"`
-	AlertCooldown                string   `json:"alert_cooldown"`
-	ClassicalAlertThreshold      int      `json:"classical_alert_threshold"`
-	TLSFailureAlertThreshold     int      `json:"tls_failure_alert_threshold"`
-	BackendFailureAlertThreshold int      `json:"backend_failure_alert_threshold"`
-	FailedRequestThreshold       int      `json:"failed_request_threshold"`
-	RequestRateThreshold         int      `json:"request_rate_threshold"`
+	Listen                        string   `json:"listen"`
+	AdminListen                   string   `json:"admin_listen"`
+	Backend                       string   `json:"backend"`
+	CertFile                      string   `json:"cert_file"`
+	KeyFile                       string   `json:"key_file"`
+	Policy                        string   `json:"policy"`
+	AllowInsecureBackend          bool     `json:"allow_insecure_backend"`
+	PreserveHost                  bool     `json:"preserve_host"`
+	BackendCAFile                 string   `json:"backend_ca_file"`
+	HealthCheckPath               string   `json:"health_check_path"`
+	HealthCheckMethod             string   `json:"health_check_method"`
+	HealthCheckTimeout            string   `json:"health_check_timeout"`
+	BackendResponseHeaderTimeout  string   `json:"backend_response_header_timeout"`
+	BackendMaxConnsPerHost        int      `json:"backend_max_conns_per_host"`
+	BackendMaxIdleConnsPerHost    int      `json:"backend_max_idle_conns_per_host"`
+	RateLimitRequests             int      `json:"rate_limit_requests"`
+	RateLimitWindow               string   `json:"rate_limit_window"`
+	MaxConcurrentConnectionsPerIP int      `json:"max_concurrent_connections_per_ip"`
+	OperationalAllowedCIDRs       []string `json:"operational_allowed_cidrs"`
+	SecurityEventRetention        string   `json:"security_event_retention"`
+	SecurityEventMax              int      `json:"security_event_max"`
+	SecurityWindow                string   `json:"security_window"`
+	AlertCooldown                 string   `json:"alert_cooldown"`
+	ClassicalAlertThreshold       int      `json:"classical_alert_threshold"`
+	TLSFailureAlertThreshold      int      `json:"tls_failure_alert_threshold"`
+	BackendFailureAlertThreshold  int      `json:"backend_failure_alert_threshold"`
+	FailedRequestThreshold        int      `json:"failed_request_threshold"`
+	RequestRateThreshold          int      `json:"request_rate_threshold"`
 }
 
 func (c *Config) applyDefaults() {
@@ -97,6 +101,9 @@ func (c *Config) applyDefaults() {
 	}
 	if c.BackendMaxIdleConnsPerHost == 0 {
 		c.BackendMaxIdleConnsPerHost = 32
+	}
+	if c.RateLimitWindow == "" {
+		c.RateLimitWindow = "1m"
 	}
 	if c.OperationalAllowedCIDRs == nil {
 		c.OperationalAllowedCIDRs = []string{"127.0.0.1/32", "::1/128"}
@@ -131,6 +138,13 @@ func (c *Config) applyDefaults() {
 }
 
 func (c *Config) validate() error {
+	if c.AdminListen != "" {
+		_, port, err := net.SplitHostPort(c.AdminListen)
+		portNumber, portErr := strconv.Atoi(port)
+		if err != nil || portErr != nil || portNumber < 0 || portNumber > 65535 {
+			return errors.New("admin_listen must be a valid host:port address")
+		}
+	}
 	if c.Policy != "allow_classical" && c.Policy != "require_pq" {
 		return fmt.Errorf("policy must be %q or %q", "allow_classical", "require_pq")
 	}
@@ -171,6 +185,15 @@ func (c *Config) validate() error {
 	}
 	if _, err := boundedDuration("backend_response_header_timeout", c.BackendResponseHeaderTimeout, 5*time.Minute); err != nil {
 		return err
+	}
+	if _, err := boundedDuration("rate_limit_window", c.RateLimitWindow, time.Hour); err != nil {
+		return err
+	}
+	if c.RateLimitRequests < 0 || c.RateLimitRequests > 1_000_000 {
+		return errors.New("rate_limit_requests must be between 0 and 1000000")
+	}
+	if c.MaxConcurrentConnectionsPerIP < 0 || c.MaxConcurrentConnectionsPerIP > 100000 {
+		return errors.New("max_concurrent_connections_per_ip must be between 0 and 100000")
 	}
 	if c.BackendMaxConnsPerHost < 1 || c.BackendMaxConnsPerHost > 100000 {
 		return errors.New("backend_max_conns_per_host must be between 1 and 100000")
@@ -223,6 +246,7 @@ func applyEnvironment(cfg *Config) error {
 		set  func(string)
 	}{
 		{"PQSHIELD_LISTEN", func(v string) { cfg.Listen = v }},
+		{"PQSHIELD_ADMIN_LISTEN", func(v string) { cfg.AdminListen = v }},
 		{"PQSHIELD_BACKEND", func(v string) { cfg.Backend = v }},
 		{"PQSHIELD_CERT_FILE", func(v string) { cfg.CertFile = v }},
 		{"PQSHIELD_KEY_FILE", func(v string) { cfg.KeyFile = v }},
@@ -232,6 +256,7 @@ func applyEnvironment(cfg *Config) error {
 		{"PQSHIELD_HEALTH_CHECK_METHOD", func(v string) { cfg.HealthCheckMethod = strings.ToUpper(v) }},
 		{"PQSHIELD_HEALTH_CHECK_TIMEOUT", func(v string) { cfg.HealthCheckTimeout = v }},
 		{"PQSHIELD_BACKEND_RESPONSE_HEADER_TIMEOUT", func(v string) { cfg.BackendResponseHeaderTimeout = v }},
+		{"PQSHIELD_RATE_LIMIT_WINDOW", func(v string) { cfg.RateLimitWindow = v }},
 		{"PQSHIELD_SECURITY_EVENT_RETENTION", func(v string) { cfg.SecurityEventRetention = v }},
 		{"PQSHIELD_SECURITY_WINDOW", func(v string) { cfg.SecurityWindow = v }},
 		{"PQSHIELD_ALERT_COOLDOWN", func(v string) { cfg.AlertCooldown = v }},
@@ -250,6 +275,8 @@ func applyEnvironment(cfg *Config) error {
 		{"PQSHIELD_SECURITY_EVENT_MAX", func(v int) { cfg.SecurityEventMax = v }},
 		{"PQSHIELD_BACKEND_MAX_CONNS_PER_HOST", func(v int) { cfg.BackendMaxConnsPerHost = v }},
 		{"PQSHIELD_BACKEND_MAX_IDLE_CONNS_PER_HOST", func(v int) { cfg.BackendMaxIdleConnsPerHost = v }},
+		{"PQSHIELD_RATE_LIMIT_REQUESTS", func(v int) { cfg.RateLimitRequests = v }},
+		{"PQSHIELD_MAX_CONCURRENT_CONNECTIONS_PER_IP", func(v int) { cfg.MaxConcurrentConnectionsPerIP = v }},
 		{"PQSHIELD_CLASSICAL_ALERT_THRESHOLD", func(v int) { cfg.ClassicalAlertThreshold = v }},
 		{"PQSHIELD_TLS_FAILURE_ALERT_THRESHOLD", func(v int) { cfg.TLSFailureAlertThreshold = v }},
 		{"PQSHIELD_BACKEND_FAILURE_ALERT_THRESHOLD", func(v int) { cfg.BackendFailureAlertThreshold = v }},
@@ -442,15 +469,22 @@ func requireReadOnlyMethod(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
-// newHandler builds the reverse proxy plus the dashboard and stats endpoints.
+// newHandler builds the default public handler, including operational routes
+// when admin_listen is empty.
 func newHandler(cfg *Config, stats *Stats, monitors ...*SecurityMonitor) (http.Handler, error) {
+	public, _, _, err := newHandlers(cfg, stats, monitors...)
+	return public, err
+}
+
+// newHandlers builds public proxy and optional admin handlers from shared state.
+func newHandlers(cfg *Config, stats *Stats, monitors ...*SecurityMonitor) (http.Handler, http.Handler, *IPLimiter, error) {
 	cfg.applyDefaults()
 	if err := cfg.validate(); err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
 	target, err := url.Parse(cfg.Backend)
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
 	// Only expose the backend scheme and authority. Paths and query parameters
 	// can contain deployment-specific or sensitive values.
@@ -465,12 +499,13 @@ func newHandler(cfg *Config, stats *Stats, monitors ...*SecurityMonitor) (http.H
 	// set InsecureSkipVerify: HTTPS upstream certificates must validate.
 	transport, err := newBackendTransport(cfg)
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
 	probeTimeout, err := boundedDuration("health_check_timeout", cfg.HealthCheckTimeout, 30*time.Second)
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
+	limiter := newIPLimiter(cfg)
 
 	proxy := &httputil.ReverseProxy{
 		Transport: transport,
@@ -528,6 +563,7 @@ func newHandler(cfg *Config, stats *Stats, monitors ...*SecurityMonitor) (http.H
 
 	mux := http.NewServeMux()
 	securityAPI := securityAPIHandler(monitor, allowedPrefixes)
+	mux.HandleFunc("/__pqshield/metrics", metricsHandler(stats, monitor, allowedPrefixes))
 	mux.Handle("/__pqshield/security/", securityAPI)
 	mux.HandleFunc("/__pqshield/stats", func(w http.ResponseWriter, r *http.Request) {
 		if !operationalAccessAllowed(r.RemoteAddr, allowedPrefixes) {
@@ -620,18 +656,40 @@ func newHandler(cfg *Config, stats *Stats, monitors ...*SecurityMonitor) (http.H
 		slog.Info("proxied request", "remote_addr", r.RemoteAddr, "method", r.Method, "key_exchange", group, "pq", pq)
 		proxy.ServeHTTP(w, r)
 	}
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	publicHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Observe the raw escaped path before any routing can canonicalize it.
 		monitor.RecordSuspiciousRequest(r.RemoteAddr, r.URL.EscapedPath())
+		if !limiter.AllowRequest(r) {
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			http.Error(w, "request limit exceeded", http.StatusTooManyRequests)
+			return
+		}
 		// ServeMux answers //a//b and /a/../b with a 307 redirect. Send only the
 		// reserved operational namespace through it; every application path goes
 		// to the backend unchanged, including its escaped form.
 		if isOperationalPath(r.URL.Path) {
+			if cfg.AdminListen != "" {
+				http.NotFound(w, r)
+				return
+			}
 			mux.ServeHTTP(w, r)
 			return
 		}
 		proxyRequest(w, r)
-	}), nil
+	})
+	if cfg.AdminListen == "" {
+		return publicHandler, nil, limiter, nil
+	}
+	adminHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		monitor.RecordSuspiciousRequest(r.RemoteAddr, r.URL.EscapedPath())
+		if !isOperationalPath(r.URL.Path) {
+			http.NotFound(w, r)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+	return publicHandler, adminHandler, limiter, nil
 }
 
 // isOperationalPath reports whether the decoded request path belongs to the
@@ -842,7 +900,7 @@ func main() {
 
 	stats := newStats()
 	monitor := NewSecurityMonitor(cfg)
-	handler, err := newHandler(cfg, stats, monitor)
+	publicHandler, adminHandler, limiter, err := newHandlers(cfg, stats, monitor)
 	if err != nil {
 		slog.Error("handler initialization failed", "error", err)
 		os.Exit(1)
@@ -853,26 +911,99 @@ func main() {
 		os.Exit(1)
 	}
 
+	srv := newHTTPServer(cfg.Listen, publicHandler, tlsCfg, monitor, limiter, true)
+
+	target, _ := url.Parse(cfg.Backend) // loadConfig validated this URL.
+	slog.Info("PQ Shield listening", "listen", cfg.Listen, "backend", safeBackendAddress(target), "policy", cfg.Policy)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	var adminSrv *http.Server
+	if adminHandler != nil {
+		adminSrv = newHTTPServer(cfg.AdminListen, adminHandler, tlsCfg, monitor, nil, false)
+		slog.Info("admin listener configured", "listen", cfg.AdminListen)
+	} else {
+		slog.Info("dashboard available", "path", "/__pqshield/")
+	}
+	if err := serveWithOptionalAdmin(ctx, srv, adminSrv); err != nil {
+		slog.Error("server stopped with error", "error", err)
+		os.Exit(1)
+	}
+}
+
+func newHTTPServer(addr string, handler http.Handler, tlsCfg *tls.Config, monitor *SecurityMonitor, limiter *IPLimiter, recordConnections bool) *http.Server {
 	srv := &http.Server{
-		Addr:              cfg.Listen,
+		Addr:              addr,
 		Handler:           handler,
 		ErrorLog:          securityServerLogger(monitor),
 		TLSConfig:         tlsCfg,
-		ConnState:         newTLSConnectionRecorder(monitor),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    1 << 20,
 	}
-
-	target, _ := url.Parse(cfg.Backend) // loadConfig validated this URL.
-	slog.Info("PQ Shield listening", "listen", cfg.Listen, "backend", safeBackendAddress(target), "policy", cfg.Policy)
-	slog.Info("dashboard available", "path", "/__pqshield/")
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	if err := serveUntilShutdown(ctx, srv, func() error {
-		return srv.ListenAndServeTLS("", "")
-	}); err != nil {
-		slog.Error("server stopped with error", "error", err)
-		os.Exit(1)
+	if recordConnections {
+		srv.ConnState = newTLSConnectionRecorder(monitor)
 	}
+	if limiter != nil {
+		srv.ConnContext = limiter.ConnContext
+		previousConnState := srv.ConnState
+		srv.ConnState = func(conn net.Conn, state http.ConnState) {
+			limiter.ConnState(conn, state)
+			if previousConnState != nil {
+				previousConnState(conn, state)
+			}
+		}
+	}
+	return srv
+}
+
+func serveWithOptionalAdmin(ctx context.Context, public, admin *http.Server) error {
+	if admin == nil {
+		return serveUntilShutdown(ctx, public, func() error {
+			return public.ListenAndServeTLS("", "")
+		})
+	}
+	adminListener, err := net.Listen("tcp", admin.Addr)
+	if err != nil {
+		return fmt.Errorf("admin listener setup: %w", err)
+	}
+
+	serveErr := make(chan error, 1)
+	adminFailure := make(chan error, 1)
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		err := admin.ServeTLS(adminListener, "", "")
+		serveErr <- err
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			adminFailure <- err
+			cancel()
+		}
+	}()
+
+	publicErr := serveUntilShutdown(runCtx, public, func() error {
+		return public.ListenAndServeTLS("", "")
+	})
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer shutdownCancel()
+	if err := admin.Shutdown(shutdownCtx); err != nil {
+		_ = admin.Close()
+		if publicErr == nil {
+			return fmt.Errorf("admin graceful shutdown: %w", err)
+		}
+	}
+	select {
+	case adminErr := <-adminFailure:
+		if publicErr == nil {
+			return adminErr
+		}
+	default:
+	}
+	// The Serve goroutine must finish before returning, including when public
+	// listener startup failed before the admin listener could be shut down.
+	select {
+	case <-serveErr:
+	case <-time.After(15 * time.Second):
+		_ = admin.Close()
+	}
+	return publicErr
 }
